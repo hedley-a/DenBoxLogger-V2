@@ -1,0 +1,485 @@
+<!--
+This is the web-based dashboard for the DBL BLE Logger. 
+It connects to the logger via Web Bluetooth, displays live sensor data, 
+and allows configuration and data export. 40-byte payload size.
+Aligned to version 0.2.1 of the firmware.
+-->
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DBL-ver.0.2.1</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8;
+      --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; padding: 1.5rem; background: var(--bg); color: var(--text); }
+    .container { max-width: 820px; margin: 0 auto; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: 1.5rem; }
+    h1 { margin: 0; font-size: 1.5rem; }
+    .status-bar { display: flex; align-items: center; gap: 0.75rem; font-size: 0.9rem; color: var(--muted); }
+    .badge { padding: 0.25rem 0.65rem; border-radius: 999px; font-weight: 600; font-size: 0.8rem; background: #334155; color: var(--text); }
+    .badge.connected { background: rgba(34, 197, 94, 0.2); color: var(--ok); }
+    .controls { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-bottom: 1.5rem; align-items: center; }
+    input[type="password"], input[type="text"] {
+      background: var(--card); border: 1px solid #334155; color: var(--text);
+      padding: 0.55rem 0.75rem; border-radius: 0.5rem; font-size: 0.9rem;
+    }
+    button {
+      background: var(--accent); color: #0f172a; border: none; padding: 0.55rem 0.95rem;
+      border-radius: 0.5rem; font-weight: 600; cursor: pointer; font-size: 0.9rem;
+    }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    button.secondary { background: #334155; color: var(--text); }
+    button.danger { background: var(--err); color: #fff; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; }
+    .card { background: var(--card); padding: 1.15rem; border-radius: 0.75rem; border: 1px solid #334155; }
+    .card .label { font-size: 0.85rem; color: var(--muted); margin-bottom: 0.4rem; }
+    .card .value { font-size: 1.65rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .card .sub { font-size: 0.85rem; color: var(--accent); margin-top: 0.25rem; }
+    dialog { background: var(--card); color: var(--text); border: 1px solid #475569; border-radius: 0.75rem; padding: 1.5rem; max-width: 400px; width: 90%; }
+    dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 1rem; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>DBL-ver.0.2.1</h1>
+      <div class="status-bar">
+        <span id="utcStatus">UTC Sync: Waiting...</span>
+        <span id="connBadge" class="badge">Disconnected</span>
+      </div>
+    </div>
+    <div style="display:flex; align-items:center; gap:0.35rem;">
+      <input type="password" id="fleetSecretInput" placeholder="Fleet Secret Key" title="Saved automatically in browser" />
+      <button type="button" id="btnToggleSecret" class="secondary" title="Show/Hide Fleet Secret" style="padding:0.55rem 0.7rem;">👁</button>
+    </div>
+  </header>
+
+  <div class="controls">
+    <button id="btnConnect">Connect Logger</button>
+    <button id="btnExtend" class="secondary" disabled>+5 Min Session</button>
+    <button id="btnDownload" class="secondary" disabled>Download Logs</button>
+    <button id="btnConfig" class="secondary" disabled>Config</button>
+    <button id="btnDisconnect" class="danger" disabled>Disconnect</button>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="label">Ambient Probe (D0)</div>
+      <div class="value" id="valAmb">00.00 °C</div>
+    </div>
+    <div class="card">
+      <div class="label">DBP Probe (D1)</div>
+      <div class="value" id="valDbp">00.00 °C</div>
+    </div>
+    <div class="card">
+      <div class="label">Rate (dT/dt)</div>
+      <div class="value" id="valRdev">00.00 °C/min</div>
+    </div>
+    <div class="card">
+      <div class="label">Battery (VBAT)</div>
+      <div class="value" id="valVbat">00.00 V</div>
+      <div class="sub" id="valBattPct">Level: 0%</div>
+    </div>
+    <div class="card">
+      <div class="label">Enclosure Temp</div>
+      <div class="value" id="valShtTemp">00.00 °C</div>
+    </div>
+    <div class="card">
+      <div class="label">Enclosure RH</div>
+      <div class="value" id="valShtHum">00.00 %RH</div>
+    </div>
+    <div class="card">
+      <div class="label">BLE Link &amp; Diagnostics</div>
+      <div class="value" id="valRssi">00 dBm</div>
+      <div class="sub" id="valLinkStat">Quality: -- | Errors: None</div>
+    </div>
+  </div>
+</div>
+
+<!-- Passcode-Protected Setup / Config Modal -->
+<dialog id="configDialog">
+  <h3 style="margin-top:0;">DBL-ver.0.2.0 Configuration</h3>
+  <p style="font-size:0.85rem; color:var(--muted);">Sends <code>CTRL_CMD_START_SETUP (0x06)</code> to enter SETUP state.</p>
+  <label style="display:block; font-size:0.85rem; margin-bottom:0.35rem;">Optional Custom Device Name (max 15 chars):</label>
+  <input type="text" id="cfgDeviceName" maxlength="15" placeholder="e.g. Logger-Lab1" style="width:100%;" />
+  <div class="modal-actions">
+    <button id="btnCancelCfg" class="secondary">Cancel</button>
+    <button id="btnSendCfg">Send Config</button>
+  </div>
+</dialog>
+
+<script>
+  const DASHBOARD_VER = "0.2.1";
+  document.title = `DBL-ver.${DASHBOARD_VER}`;
+  document.querySelector("h1").textContent = `DBL-ver.${DASHBOARD_VER}`;
+
+  const SERVICE_UUID = 0x1234;
+  const DATA_UUID    = 0x5678;
+  const AUTH_UUID    = 0x5679;
+  const CTRL_UUID    = 0x567A;
+
+  const CTRL_CMD_EXTEND_5MIN  = 0x01;
+  const CTRL_STATUS_WARN_1MIN = 0x02;
+  const CTRL_CMD_SYNC_TIME    = 0x04;
+  const CTRL_CMD_START_DWNLD  = 0x05;
+  const CTRL_CMD_START_SETUP  = 0x06;
+  const CTRL_STATUS_CMD_DONE  = 0x07;
+
+  const BATT_PCT_MAP = new Uint8Array([0, 10, 25, 50, 80, 95, 100]);
+
+  let bleDevice = null, dataChar = null, authChar = null, ctrlChar = null;
+  let lastSeq = null;
+  let rxMissedPackets = 0;
+  let autoScanAbort = null;
+  let isConnecting = false;
+
+  const el = (id) => document.getElementById(id);
+
+  // Persist Fleet Secret Key in localStorage
+  const secretInput = el("fleetSecretInput");
+  secretInput.value = localStorage.getItem("logger_fleet_secret") || "MyFleetSecretKey2026";
+  secretInput.addEventListener("change", () => {
+    localStorage.setItem("logger_fleet_secret", secretInput.value);
+  });
+
+  // Eye toggle button to show/hide Fleet Secret Key
+  el("btnToggleSecret").addEventListener("click", () => {
+    const isHidden = secretInput.type === "password";
+    secretInput.type = isHidden ? "text" : "password";
+    el("btnToggleSecret").textContent = isHidden ? "🙈" : "👁";
+  });
+
+  function formatUptime(sec) {
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    return d > 0 ? `${d}d ${h}h ${m}m` : (h > 0 ? `${h}h ${m}m` : `${m}m ${sec % 60}s`);
+  }
+
+  function decodeErrors(flags, txDropCount) {
+    const errs = [];
+    if (flags & 0x01) errs.push("Amb");
+    if (flags & 0x02) errs.push("DBP");
+    if (flags & 0x04) errs.push("SHT41");
+    if ((flags & 0x08) || txDropCount > 0) errs.push(`BLE(${txDropCount})`);
+    return errs.length ? errs.join(", ") : "None";
+  }
+
+  function resetDisplayToZero() {
+    document.querySelector("h1").textContent = `DBL-ver.${DASHBOARD_VER}`;
+    el("valAmb").textContent      = "00.00 °C";
+    el("valDbp").textContent      = "00.00 °C";
+    el("valRdev").textContent     = "00.00 °C/min";
+    el("valVbat").textContent     = "00.00 V";
+    el("valBattPct").textContent  = "Level: 0%";
+    el("valShtTemp").textContent  = "00.00 °C";
+    el("valShtHum").textContent   = "00.00 %RH";
+    el("utcStatus").textContent   = "UTC Sync: Waiting...";
+    el("valRssi").textContent     = "00 dBm";
+    el("valLinkStat").textContent = "Quality: -- | Errors: None";
+    lastSeq = null;
+    rxMissedPackets = 0;
+  }
+
+  function setConnectedUI(connected, name = "") {
+    const badge = el("connBadge");
+    badge.textContent = connected ? `Connected (${name})` : "Disconnected";
+    badge.classList.toggle("connected", connected);
+
+    el("btnConnect").disabled    = connected;
+    el("btnExtend").disabled     = !connected;
+    el("btnDownload").disabled   = !connected;
+    el("btnConfig").disabled     = !connected;
+    el("btnDisconnect").disabled = !connected;
+
+    if (!connected) resetDisplayToZero();
+  }
+
+  // Pure-JS SHA-256 fallback so auth works even when opened via file:// (where crypto.subtle is undefined)
+  async function sha256Bytes(msgBytes) {
+    if (window.crypto && window.crypto.subtle) {
+      const buf = await window.crypto.subtle.digest("SHA-256", msgBytes);
+      return new Uint8Array(buf);
+    }
+    const K = [
+      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+    ];
+    const h = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    const bitLen = msgBytes.length * 8;
+    const totalLen = (((msgBytes.length + 8) >> 6) + 1) << 6;
+    const pad = new Uint8Array(totalLen);
+    pad.set(msgBytes);
+    pad[msgBytes.length] = 0x80;
+    const dv = new DataView(pad.buffer);
+    dv.setUint32(totalLen - 4, bitLen, false);
+    const w = new Uint32Array(64);
+    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+    for (let off = 0; off < totalLen; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15]>>>3);
+        const s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2]>>>10);
+        w[i] = (w[i-16] + s0 + w[i-7] + s1) >>> 0;
+      }
+      let [a,b,c,d,e,f,g,hh] = h;
+      for (let i = 0; i < 64; i++) {
+        const S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+        const ch = (e & f) ^ ((~e) & g);
+        const t1 = (hh + S1 + ch + K[i] + w[i]) >>> 0;
+        const S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        hh = g; g = f; f = e; e = (d + t1) >>> 0;
+        d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      h[0]=(h[0]+a)>>>0; h[1]=(h[1]+b)>>>0; h[2]=(h[2]+c)>>>0; h[3]=(h[3]+d)>>>0;
+      h[4]=(h[4]+e)>>>0; h[5]=(h[5]+f)>>>0; h[6]=(h[6]+g)>>>0; h[7]=(h[7]+hh)>>>0;
+    }
+    const out = new Uint8Array(32);
+    const outDv = new DataView(out.buffer);
+    h.forEach((v, i) => outDv.setUint32(i * 4, v, false));
+    return out;
+  }
+
+  // SHA-256(8B Nonce || FleetSecret) -> first 8 bytes (used in Provisioning Mode D3=LOW)
+  async function authenticateLogger(authCharacteristic) {
+    if (!authCharacteristic.properties.read) {
+      await authCharacteristic.writeValue(new Uint8Array(8));
+      return;
+    }
+    const nonceView = await authCharacteristic.readValue();
+    const nonce = new Uint8Array(nonceView.buffer, nonceView.byteOffset, nonceView.byteLength);
+    const secretBytes = new TextEncoder().encode(secretInput.value);
+
+    const combined = new Uint8Array(nonce.length + secretBytes.length);
+    combined.set(nonce, 0);
+    combined.set(secretBytes, nonce.length);
+
+    const fullHash = await sha256Bytes(combined);
+    const resp8B   = fullHash.slice(0, 8);
+    await authCharacteristic.writeValue(resp8B);
+  }
+
+  // Parses the 40-byte SensorPayload struct
+  function handleDataNotification(event) {
+    const dv = event.target.value;
+    if (dv.byteLength < 40) {
+      console.warn(`Expected 40-byte payload, got ${dv.byteLength} bytes`);
+      return;
+    }
+
+    const p = {
+      ambTemp:        dv.getFloat32(0, true),
+      dbpTemp:        dv.getFloat32(4, true),
+      rDev:           dv.getFloat32(8, true),
+      batteryVoltage: dv.getFloat32(12, true),
+      sht41Temp:      dv.getFloat32(16, true),
+      sht41Humid:     dv.getFloat32(20, true),
+      uptimeSec:      dv.getUint32(24, true),
+      txDropCount:    dv.getUint16(28, true),
+      batteryLevel:   dv.getUint8(30) & 0x07,
+      rssi:           dv.getInt8(31),
+      errorFlags:     dv.getUint8(32),
+      packetSeq:      dv.getUint8(33),
+      fwVersion:      `${dv.getUint8(34)}.${dv.getUint8(35)}.${dv.getUint8(36)}`
+    };
+
+    if (lastSeq !== null) {
+      const expected = (lastSeq + 1) & 0xFF;
+      if (p.packetSeq !== expected) {
+        rxMissedPackets += (p.packetSeq - expected + 256) & 0xFF;
+      }
+    }
+    lastSeq = p.packetSeq;
+
+    document.querySelector("h1").textContent = `DBL-ver.${p.fwVersion}`;
+
+    el("valAmb").textContent  = (p.errorFlags & 0x01 || p.ambTemp <= -90) ? "FAULT" : `${p.ambTemp.toFixed(2)} °C`;
+    el("valDbp").textContent  = (p.errorFlags & 0x02 || p.dbpTemp <= -90) ? "FAULT" : `${p.dbpTemp.toFixed(2)} °C`;
+    el("valRdev").textContent = Number.isNaN(p.rDev) ? "WAIT (3 pts)" : `${p.rDev.toFixed(3)} °C/min`;
+
+    const pct = BATT_PCT_MAP[p.batteryLevel] ?? 0;
+    el("valVbat").textContent    = `${p.batteryVoltage.toFixed(2)} V`;
+    el("valBattPct").textContent = `Level: ${pct}% (State ${p.batteryLevel}/6)`;
+
+    el("valShtTemp").textContent = (p.errorFlags & 0x04 || Number.isNaN(p.sht41Temp)) ? "FAULT" : `${p.sht41Temp.toFixed(1)} °C`;
+    el("valShtHum").textContent  = (p.errorFlags & 0x04 || Number.isNaN(p.sht41Humid)) ? "FAULT" : `${p.sht41Humid.toFixed(1)} %RH`;
+
+    el("valRssi").textContent = `${p.rssi} dBm`;
+    const quality = p.rssi >= -65 ? "Good" : (p.rssi >= -80 ? "Fair" : "Weak");
+    const errText = decodeErrors(p.errorFlags, p.txDropCount);
+    el("valLinkStat").textContent = `Quality: ${quality} | Up: ${formatUptime(p.uptimeSec)} | Errors: ${errText}`;
+  }
+
+  function handleControlNotification(event) {
+    const opcode = event.target.value.getUint8(0);
+    if (opcode === CTRL_STATUS_WARN_1MIN) {
+      alert("Warning: Logger BLE session will auto-disconnect in 1 minute. Click '+5 Min Session' to stay connected.");
+    } else if (opcode === CTRL_STATUS_CMD_DONE) {
+      console.log("Logger acknowledged command complete.");
+    }
+  }
+
+  async function syncTime() {
+    const epochSec = Math.floor(Date.now() / 1000);
+    const buf = new ArrayBuffer(5);
+    const dv  = new DataView(buf);
+    dv.setUint8(0, CTRL_CMD_SYNC_TIME);
+    dv.setUint32(1, epochSec, true);
+    await ctrlChar.writeValue(buf);
+    el("utcStatus").textContent = `UTC Sync: ${new Date(epochSec * 1000).toISOString().slice(11, 19)}Z`;
+  }
+
+  // Shared connection & auto-auth routine used by both Manual Picker and Background Auto-Connect
+  async function connectToDevice(device) {
+    if (isConnecting) return;
+    isConnecting = true;
+
+    try {
+      if (autoScanAbort) {
+        autoScanAbort.abort();
+        autoScanAbort = null;
+      }
+
+      bleDevice = device;
+      el("connBadge").textContent = `Connecting to ${bleDevice.name || "Logger"}...`;
+
+      bleDevice.removeEventListener("gattserverdisconnected", onDisconnected);
+      bleDevice.addEventListener("gattserverdisconnected", onDisconnected);
+
+      const server  = await bleDevice.gatt.connect();
+      const service = await server.getPrimaryService(SERVICE_UUID);
+
+      dataChar = await service.getCharacteristic(DATA_UUID);
+      authChar = await service.getCharacteristic(AUTH_UUID);
+      ctrlChar = await service.getCharacteristic(CTRL_UUID);
+
+      // 1. Check if we are already auto-authenticated (Bonded Field Mode, D3 == HIGH)
+      let initialVal = null;
+      let authModeLabel = "Bonded";
+      try {
+        initialVal = await dataChar.readValue();
+        console.log("Bonded Field Mode: Auto-authenticated via encrypted link!");
+      } catch (readErr) {
+        // Read blocked -> Magnet/Provisioning Mode (D3 == LOW) requires Fleet Secret handshake
+        console.log("Provisioning Mode: Running Fleet Secret challenge-response...");
+        authModeLabel = "Provisioned";
+        await authenticateLogger(authChar);
+        initialVal = await dataChar.readValue();
+      }
+
+      // 2. Subscribe to live notifications
+      await dataChar.startNotifications();
+      dataChar.addEventListener("characteristicvaluechanged", handleDataNotification);
+
+      await ctrlChar.startNotifications();
+      ctrlChar.addEventListener("characteristicvaluechanged", handleControlNotification);
+
+      setConnectedUI(true, bleDevice.name || "Logger", authModeLabel);
+      await syncTime();
+
+      if (initialVal) {
+        handleDataNotification({ target: { value: initialVal } });
+      }
+    } catch (err) {
+      console.error("BLE Connect Error:", err);
+      setConnectedUI(false);
+      alert(`Connection failed: ${err.message}`);
+    } finally {
+      isConnecting = false;
+    }
+  }
+
+  function onDisconnected() {
+    setConnectedUI(false);
+  }
+
+  // Background Auto-Connect for previously permitted loggers (zero picker needed)
+  async function startBackgroundAutoConnect() {
+    if (!navigator.bluetooth || !navigator.bluetooth.getDevices) return;
+    try {
+      const permitted = await navigator.bluetooth.getDevices();
+      if (!permitted || permitted.length === 0) return;
+
+      const target = permitted[0];
+      if (!target.watchAdvertisements) return;
+
+      el("connBadge").textContent = `Auto-scanning for ${target.name || "Bonded Logger"}...`;
+      autoScanAbort = new AbortController();
+
+      target.addEventListener("advertisementreceived", async () => {
+        if (!bleDevice || !bleDevice.gatt.connected) {
+          await connectToDevice(target);
+        }
+      }, { once: true });
+
+      await target.watchAdvertisements({ signal: autoScanAbort.signal });
+    } catch (err) {
+      if (err.name !== "AbortError") {
+        console.log("Background auto-scan unavailable:", err.message);
+      }
+    }
+  }
+
+  el("btnConnect").addEventListener("click", async () => {
+    try {
+      const device = await navigator.bluetooth.requestDevice({
+        filters: [{ services: [SERVICE_UUID] }],
+        optionalServices: [SERVICE_UUID]
+      });
+      await connectToDevice(device);
+    } catch (err) {
+      if (err.name !== "NotFoundError") {
+        console.error("Device Picker Error:", err);
+      }
+    }
+  });
+
+  el("btnExtend").addEventListener("click", async () => {
+    await ctrlChar.writeValue(new Uint8Array([CTRL_CMD_EXTEND_5MIN]));
+  });
+
+  el("btnDownload").addEventListener("click", async () => {
+    await ctrlChar.writeValue(new Uint8Array([CTRL_CMD_START_DWNLD, 0x00]));
+  });
+
+  el("btnConfig").addEventListener("click", () => el("configDialog").showModal());
+  el("btnCancelCfg").addEventListener("click", () => el("configDialog").close());
+
+  el("btnSendCfg").addEventListener("click", async () => {
+    const nameBytes = new TextEncoder().encode(el("cfgDeviceName").value.trim().slice(0, 15));
+    const payload   = new Uint8Array(1 + nameBytes.length);
+    payload[0] = CTRL_CMD_START_SETUP;
+    payload.set(nameBytes, 1);
+    await ctrlChar.writeValue(payload);
+    el("configDialog").close();
+  });
+
+  el("btnDisconnect").addEventListener("click", () => {
+    if (bleDevice && bleDevice.gatt.connected) {
+      bleDevice.gatt.disconnect();
+    }
+    setConnectedUI(false);
+  });
+
+  // Automatically watch for previously paired loggers when dashboard opens
+  window.addEventListener("load", startBackgroundAutoConnect);
+</script>
+</body>
+</html>
+ 

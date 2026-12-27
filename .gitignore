@@ -1,0 +1,28 @@
+# 1. Ignore everything by default
+*
+
+# 2. Un-ignore directories, EXCEPT PlatformIO's build/library cache
+!*/
+.pio/
+
+# 3. Always keep the .gitignore file itself
+!.gitignore
+
+# 4. Un-ignore your specific file types anywhere in the project
+!*.ini
+!*.h
+!*.cpp
+!*.py
+!*.md
+!*.example
+
+# 5. Un-ignore specific files at exact paths
+!/docs/index.html
+!/.github/copilot-instructions.md
+!/.vscode/extensions.json
+!/.vscode/settings.json
+!**/README
+
+
+# 6. Re-ignore sensitive header files (MUST stay at the bottom)
+**/secrets.h
