@@ -286,3 +286,12 @@ function decodeLogBlock128(buffer, phoneSyncEpoch, deviceUptimeMins) {
   return { blockEpoch, battPct, battHours, sysSummary, records };
 }
 ```
+-27 December 
+Session handoff
+Implemented 128-byte QSPI log storage, BLE history transfer, and PWA download/CSV support.
+Build and focused format/decoder checks passed. Firmware was flashed successfully; commit 338c97c is on main.
+The hosted PWA is now version 0.2.2. Your PC’s console reports that characteristic 0x567B is missing, so this is not a wait-for-data issue.
+The likely cause is a stale Linux Bluetooth GATT cache after the firmware update. The firmware also lacks a Service Changed indication, which would make future schema updates more reliable.
+Next time: forget/remove the logger in Linux Bluetooth Settings, reconnect from the current PWA, and hold the magnet continuously for over a second to open fast advertising. Don’t clear the logger’s bond table. If reconnecting still fails, we can add Service Changed support and rebuild.
+
+The working tree was clean after publishing. Good night.
