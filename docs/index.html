@@ -1,7 +1,7 @@
 <!--
 This is the web-based dashboard for the DBL BLE Logger. 
 It connects to the logger via Web Bluetooth, displays live sensor data, 
-and allows configuration and data export. 40-byte payload size.
+and allows configuration and data export. 36-byte payload size.
 Aligned to version 0.2.1 of the firmware.
 -->
 
@@ -72,12 +72,16 @@ Aligned to version 0.2.1 of the firmware.
 
   <div class="grid">
     <div class="card">
-      <div class="label">Ambient Probe (D0)</div>
+      <div class="label">Ambient / TMP102 (D4-D5)</div>
       <div class="value" id="valAmb">00.00 °C</div>
     </div>
     <div class="card">
-      <div class="label">DBP Probe (D1)</div>
+      <div class="label">DBP Probe (A0 / D0)</div>
       <div class="value" id="valDbp">00.00 °C</div>
+    </div>
+    <div class="card">
+      <div class="label">TOP Probe (A1 / D1)</div>
+      <div class="value" id="valTop">00.00 °C</div>
     </div>
     <div class="card">
       <div class="label">Rate (dT/dt)</div>
@@ -87,14 +91,6 @@ Aligned to version 0.2.1 of the firmware.
       <div class="label">Battery (VBAT)</div>
       <div class="value" id="valVbat">00.00 V</div>
       <div class="sub" id="valBattPct">Level: 0%</div>
-    </div>
-    <div class="card">
-      <div class="label">Enclosure Temp</div>
-      <div class="value" id="valShtTemp">00.00 °C</div>
-    </div>
-    <div class="card">
-      <div class="label">Enclosure RH</div>
-      <div class="value" id="valShtHum">00.00 %RH</div>
     </div>
     <div class="card">
       <div class="label">BLE Link &amp; Diagnostics</div>
@@ -166,9 +162,9 @@ Aligned to version 0.2.1 of the firmware.
 
   function decodeErrors(flags, txDropCount) {
     const errs = [];
-    if (flags & 0x01) errs.push("Amb");
+    if (flags & 0x01) errs.push("TOP");
     if (flags & 0x02) errs.push("DBP");
-    if (flags & 0x04) errs.push("SHT41");
+    if (flags & 0x04) errs.push("TMP102");
     if ((flags & 0x08) || txDropCount > 0) errs.push(`BLE(${txDropCount})`);
     return errs.length ? errs.join(", ") : "None";
   }
@@ -177,11 +173,10 @@ Aligned to version 0.2.1 of the firmware.
     document.querySelector("h1").textContent = `DBL-ver.${DASHBOARD_VER}`;
     el("valAmb").textContent      = "00.00 °C";
     el("valDbp").textContent      = "00.00 °C";
+    el("valTop").textContent      = "00.00 °C";
     el("valRdev").textContent     = "00.00 °C/min";
     el("valVbat").textContent     = "00.00 V";
     el("valBattPct").textContent  = "Level: 0%";
-    el("valShtTemp").textContent  = "00.00 °C";
-    el("valShtHum").textContent   = "00.00 %RH";
     el("utcStatus").textContent   = "UTC Sync: Waiting...";
     el("valRssi").textContent     = "00 dBm";
     el("valLinkStat").textContent = "Quality: -- | Errors: None";
@@ -256,7 +251,7 @@ Aligned to version 0.2.1 of the firmware.
     return out;
   }
 
-  // SHA-256(8B Nonce || FleetSecret) -> first 8 bytes (used in Provisioning Mode D3=LOW)
+  // SHA-256(8B Nonce || FleetSecret) -> first 8 bytes (used in Provisioning Mode D7=LOW)
   async function authenticateLogger(authCharacteristic) {
     if (!authCharacteristic.properties.read) {
       await authCharacteristic.writeValue(new Uint8Array(8));
@@ -275,28 +270,27 @@ Aligned to version 0.2.1 of the firmware.
     await authCharacteristic.writeValue(resp8B);
   }
 
-  // Parses the 40-byte SensorPayload struct
+  // Parses the 36-byte SensorPayload struct
   function handleDataNotification(event) {
     const dv = event.target.value;
-    if (dv.byteLength < 40) {
-      console.warn(`Expected 40-byte payload, got ${dv.byteLength} bytes`);
+    if (dv.byteLength < 36) {
+      console.warn(`Expected 36-byte payload, got ${dv.byteLength} bytes`);
       return;
     }
 
     const p = {
-      ambTemp:        dv.getFloat32(0, true),
+      topTemp:        dv.getFloat32(0, true),
       dbpTemp:        dv.getFloat32(4, true),
       rDev:           dv.getFloat32(8, true),
       batteryVoltage: dv.getFloat32(12, true),
-      sht41Temp:      dv.getFloat32(16, true),
-      sht41Humid:     dv.getFloat32(20, true),
-      uptimeSec:      dv.getUint32(24, true),
-      txDropCount:    dv.getUint16(28, true),
-      batteryLevel:   dv.getUint8(30) & 0x07,
-      rssi:           dv.getInt8(31),
-      errorFlags:     dv.getUint8(32),
-      packetSeq:      dv.getUint8(33),
-      fwVersion:      `${dv.getUint8(34)}.${dv.getUint8(35)}.${dv.getUint8(36)}`
+      ambTemp:        dv.getFloat32(16, true),
+      uptimeSec:      dv.getUint32(20, true),
+      txDropCount:    dv.getUint16(24, true),
+      batteryLevel:   dv.getUint8(26) & 0x07,
+      rssi:           dv.getInt8(27),
+      errorFlags:     dv.getUint8(28),
+      packetSeq:      dv.getUint8(29),
+      fwVersion:      `${dv.getUint8(30)}.${dv.getUint8(31)}.${dv.getUint8(32)}`
     };
 
     if (lastSeq !== null) {
@@ -309,16 +303,14 @@ Aligned to version 0.2.1 of the firmware.
 
     document.querySelector("h1").textContent = `DBL-ver.${p.fwVersion}`;
 
-    el("valAmb").textContent  = (p.errorFlags & 0x01 || p.ambTemp <= -90) ? "FAULT" : `${p.ambTemp.toFixed(2)} °C`;
+    el("valAmb").textContent  = (p.errorFlags & 0x04 || p.ambTemp <= -90) ? "FAULT" : `${p.ambTemp.toFixed(2)} °C`;
     el("valDbp").textContent  = (p.errorFlags & 0x02 || p.dbpTemp <= -90) ? "FAULT" : `${p.dbpTemp.toFixed(2)} °C`;
+    el("valTop").textContent  = (p.errorFlags & 0x01 || p.topTemp <= -90) ? "FAULT" : `${p.topTemp.toFixed(2)} °C`;
     el("valRdev").textContent = Number.isNaN(p.rDev) ? "WAIT (3 pts)" : `${p.rDev.toFixed(3)} °C/min`;
 
     const pct = BATT_PCT_MAP[p.batteryLevel] ?? 0;
     el("valVbat").textContent    = `${p.batteryVoltage.toFixed(2)} V`;
     el("valBattPct").textContent = `Level: ${pct}% (State ${p.batteryLevel}/6)`;
-
-    el("valShtTemp").textContent = (p.errorFlags & 0x04 || Number.isNaN(p.sht41Temp)) ? "FAULT" : `${p.sht41Temp.toFixed(1)} °C`;
-    el("valShtHum").textContent  = (p.errorFlags & 0x04 || Number.isNaN(p.sht41Humid)) ? "FAULT" : `${p.sht41Humid.toFixed(1)} %RH`;
 
     el("valRssi").textContent = `${p.rssi} dBm`;
     const quality = p.rssi >= -65 ? "Good" : (p.rssi >= -80 ? "Fair" : "Weak");
@@ -369,14 +361,14 @@ Aligned to version 0.2.1 of the firmware.
       authChar = await service.getCharacteristic(AUTH_UUID);
       ctrlChar = await service.getCharacteristic(CTRL_UUID);
 
-      // 1. Check if we are already auto-authenticated (Bonded Field Mode, D3 == HIGH)
+      // 1. Check if we are already auto-authenticated (Bonded Field Mode, D7 == HIGH)
       let initialVal = null;
       let authModeLabel = "Bonded";
       try {
         initialVal = await dataChar.readValue();
         console.log("Bonded Field Mode: Auto-authenticated via encrypted link!");
       } catch (readErr) {
-        // Read blocked -> Magnet/Provisioning Mode (D3 == LOW) requires Fleet Secret handshake
+        // Read blocked -> Magnet/Provisioning Mode (D7 == LOW) requires Fleet Secret handshake
         console.log("Provisioning Mode: Running Fleet Secret challenge-response...");
         authModeLabel = "Provisioned";
         await authenticateLogger(authChar);

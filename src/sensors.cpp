@@ -89,7 +89,7 @@ static uint32_t readBurstAdc(int pin)
   return (sum - minVal - maxVal) >> 4; // Divide by 16
 }
 
-static void measureNtcBurst(float &ambTempC, float &dbpTempC)
+static void measureNtcBurst(float &topTempC, float &dbpTempC)
 {
   analogReference(AR_INTERNAL_3_0);
   analogReadResolution(12);
@@ -97,13 +97,13 @@ static void measureNtcBurst(float &ambTempC, float &dbpTempC)
   digitalWrite(PIN_EXCITATION, HIGH);
   delay(3); // Allow RC filter/divider stabilization
   uint32_t vMid = readBurstAdc(PIN_HALF_BIAS);
-  uint32_t vAmb = readBurstAdc(PIN_AMB);
+  uint32_t vTop = readBurstAdc(PIN_TOP);
   uint32_t vDbp = readBurstAdc(PIN_DBP);
   digitalWrite(PIN_EXCITATION, LOW);
 
   uint32_t vExcitation = 2 * vMid;
-  uint32_t rAmb = (vExcitation > vAmb && vAmb > 10)
-                      ? (R_BIAS * vAmb) / (vExcitation - vAmb)
+  uint32_t rTop = (vExcitation > vTop && vTop > 10)
+                      ? (R_BIAS * vTop) / (vExcitation - vTop)
                       : 0;
   uint32_t rDbp = (vExcitation > vDbp && vDbp > 10)
                       ? (R_BIAS * vDbp) / (vExcitation - vDbp)
@@ -111,11 +111,11 @@ static void measureNtcBurst(float &ambTempC, float &dbpTempC)
 
   if (sys.dumpEnabled)
   {
-    Serial.printf("RAW ADC -> vMid: %lu | vAmb: %lu (R=%lu) | vDbp: %lu (R=%lu)\n",
-                  vMid, vAmb, rAmb, vDbp, rDbp);
+    Serial.printf("RAW ADC -> vMid: %lu | vTop: %lu (R=%lu) | vDbp: %lu (R=%lu)\n",
+                  vMid, vTop, rTop, vDbp, rDbp);
   }
 
-  ambTempC = lookupTempFloat(rAmb);
+  topTempC = lookupTempFloat(rTop);
   dbpTempC = lookupTempFloat(rDbp);
   NRF_SAADC->ENABLE = 0;
 }
@@ -284,12 +284,12 @@ static void resetDailyStats()
 
 void sampleFastSensors(SensorPayload &p, uint32_t sampleTimestampMs)
 {
-  measureNtcBurst(p.ambTemp, p.dbpTemp);
+  measureNtcBurst(p.topTemp, p.dbpTemp);
   updateDbpDerivative(p.dbpTemp, sampleTimestampMs);
   p.rDev = rDevValid ? latestR_dev : NAN;
 
-  // Update NTC fault bits (Bit 0 = Ambient, Bit 1 = DBP)
-  if (p.ambTemp <= -90.0f)
+  // Update NTC fault bits (Bit 0 = TOP, Bit 1 = DBP)
+  if (p.topTemp <= -90.0f)
     p.errorFlags |= (1 << 0);
   else
     p.errorFlags &= ~(1 << 0);

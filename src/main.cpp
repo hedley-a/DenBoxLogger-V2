@@ -126,7 +126,7 @@ void setup() {
   configureHardwarePins();
   shutdownOnboardFlash();
 
-  // 2. Check D3 reed switch immediately; keep UART powered down if in field mode
+  // 2. Check D7 reed switch immediately; keep UART powered down if in field mode
   if (isDebugSwitchClosed()) {
     enterDumpMode(true); // Enables UART0, starts Serial, & sets sys.dumpEnabled = true
   } else {
@@ -146,7 +146,7 @@ void setup() {
     Serial.flush();
     transitionTo(LoggerState::DUMP);
   } else {
-    armZeroPowerSenseWake(); // Arm zero-current PORT SENSE interrupt on D3
+    armZeroPowerSenseWake(); // Arm zero-current PORT SENSE interrupt on D7
     transitionTo(LoggerState::LOG);
   }
 
@@ -160,7 +160,7 @@ void loop() {
   loopCounter++;
   registerSnapshot(1, millis()); // ID 1: Top of loop
 
-  // Check for D3 switch state changes (woken via PORT SENSE ISR or polled)
+  // Check for D7 switch state changes (woken via PORT SENSE ISR or polled)
   handleDumpPinState();
 
   uint32_t loopStartMs = millis();
@@ -186,7 +186,7 @@ void loop() {
     }
 
     // ------------------------------------------------------------------------
-    // DUMP: D3 switch closed -> Serial telemetry, LEDs, & continuous advertising
+    // DUMP: D7 switch closed -> Serial telemetry, LEDs, & continuous advertising
     // ------------------------------------------------------------------------
     case LoggerState::DUMP: {
       if (!sys.dumpEnabled) { transitionTo(LoggerState::LOG); break; }

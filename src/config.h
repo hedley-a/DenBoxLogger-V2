@@ -22,7 +22,7 @@ constexpr uint8_t FW_VER_PATCH = 2;
 // 22.12.2026 : TMP102 subsitute for SHT41 -  
 // poll the OS ready bit in register 0x01 for conversion complete
 // Add: 3 users for BLE connection - advertise - allows connection setup share
-// Change dump Pin to D8  
+// Dump Pin uses D7 / P1.12
 
 // ============================================================================
 // 1. TIMING & PROTOCOL CONSTANTS
@@ -44,8 +44,8 @@ constexpr uint8_t  BLE_COOLDOWN            = 1;        // Number of loops to ski
 constexpr uint8_t  MAX_ALLOWED_CLIENTS     = 6;        // Max bonded phones allowed (LRU evicted)
 
 // Two-Mode Advertising Cadences
-constexpr uint16_t ADV_INT_PROVISIONING    = 160;      // 100 ms continuous when D3 == LOW (0.625ms units)
-constexpr uint32_t ADV_INT_FIELD_SLOW     = 4800UL;    // 10,000 ms slow cadence when D3 == HIGH
+constexpr uint16_t ADV_INT_PROVISIONING    = 160;      // 100 ms continuous when D7 == LOW (0.625ms units)
+constexpr uint32_t ADV_INT_FIELD_SLOW     = 4800UL;    // 10,000 ms slow cadence when D7 == HIGH
 constexpr uint16_t ADV_INT_FIELD_BURST     = 320;      // 200 ms interval during brief field window
 constexpr uint32_t FIELD_ADV_WINDOW_MS     = 650UL;    // ~3-4 packets per 20s window (~2-3 uA avg)
 
@@ -68,13 +68,13 @@ enum CtrlCmd : uint8_t {
 // ============================================================================
 // 2. PIN & HARDWARE DEFINITIONS (Seeed XIAO nRF52840)
 // ============================================================================
-constexpr int     DUMP_PIN       = D8; // P0.29: Reed switch / jumper for Serial & BLE dump
-constexpr uint8_t DUMP_PORT_PIN  = 29; // Raw nRF52 Port 0 pin number for SENSE interrupt
+constexpr int     DUMP_PIN       = D7; // P1.12: Reed switch / jumper for Serial & BLE dump
+constexpr uint8_t DUMP_PORT_PIN  = 12; // Raw nRF1.12 pin number for SENSE interrupt
 constexpr uint8_t TMP102_ADDR     = 0x48;
 
 constexpr int PIN_EXCITATION = D9; // Switched 3V3 bias rail for NTC voltage dividers
-constexpr int PIN_AMB        = D0; // A0 / D0: Ambient NTC thermistor probe
-constexpr int PIN_DBP        = D1; // A1 / D1: Deep-body / core NTC thermistor probe
+constexpr int PIN_DBP        = D0; // A0 / D0: Deep-body / core NTC thermistor probe
+constexpr int PIN_TOP        = D1; // A1 / D1: Top extreme NTC thermistor probe
 constexpr int PIN_HALF_BIAS  = D2; // A2 / D2: 18k/18k midpoint ratiometric reference
 
 // ============================================================================
@@ -85,7 +85,7 @@ constexpr int PIN_HALF_BIAS  = D2; // A2 / D2: 18k/18k midpoint ratiometric refe
 enum class LoggerState : uint8_t {
   BOOT = 0, // Hardware & BLE stack initialization
   LOG,      // Ultra-low-power periodic sampling + short BLE beacon bursts
-  DUMP,     // D3 switch closed: Serial telemetry, LEDs, & continuous BLE enabled
+  DUMP,     // D7 switch closed: Serial telemetry, LEDs, & continuous BLE enabled
   READ,     // Phone connected: 5s live updates & command gateway
   DWNLD,    // Streaming stored flash logs over BLE (sub-state of READ)
   SETUP,    // Receiving & saving configuration over BLE (sub-state of READ)
@@ -106,23 +106,24 @@ enum LedColor : uint8_t {
 
 // 36-byte naturally aligned BLE payload
 struct SensorPayload {
-  float    ambTemp;        // Bytes 0..3:   D0 Ambient NTC (°C)
-  float    dbpTemp;        // Bytes 4..7:   D1 DBP NTC (°C)
+  float    topTemp;        // Bytes 0..3:   A1 / D1 TOP NTC (°C)
+  float    dbpTemp;        // Bytes 4..7:   A0 / D0 DBP NTC (°C)
   float    rDev;           // Bytes 8..11:  First derivative dT/dt (°C/min)
   float    batteryVoltage; // Bytes 12..15: Raw VBAT (V)
   float    tmp102Temp;      // Bytes 16..19: Enclosure TMP102 Temp (°C)
-  //float    sht41Humid;     // Bytes 20..23: Enclosure SHT41 Humidity (%RH)
-  uint32_t uptimeSec;      // Bytes 24..27: Seconds since boot (millis() / 1000)
-  uint16_t txDropCount;    // Bytes 28..29: Cumulative failed BLE notify() count
-  uint8_t  batteryLevel;   // Byte 30:      Bits 0..2 = 3-bit battery state (0..6)
-  int8_t   rssi;           // Byte 31:      Live RX RSSI in dBm (0 if disconnected)
-  uint8_t  errorFlags;     // Byte 32:      Bit 0=AmbErr, Bit 1=DbpErr, Bit 2=ShtErr, Bit 3=TxDrop
-  uint8_t  packetSeq;      // Byte 33:      Rolling 0..255 packet counter
-  uint8_t  verMajor;       // Byte 34:      Firmware Major version
-  uint8_t  verMinor;       // Byte 35:      Firmware Minor version
-  uint8_t  verPatch;       // Byte 36:      Firmware Patch version
-  uint8_t  reserved[3];    // Bytes 37..39: Explicit 4-byte alignment padding
+  // Bytes 20..23 are uptimeSec in the current payload (reserved for future SHT41 data)
+  uint32_t uptimeSec;      // Bytes 20..23: Seconds since boot (millis() / 1000)
+  uint16_t txDropCount;    // Bytes 24..25: Cumulative failed BLE notify() count
+  uint8_t  batteryLevel;   // Byte 26:      Bits 0..2 = 3-bit battery state (0..6)
+  int8_t   rssi;           // Byte 27:      Live RX RSSI in dBm (0 if disconnected)
+  uint8_t  errorFlags;     // Byte 28:      Bit 0=TopErr, Bit 1=DbpErr, Bit 2=Tmp102Err, Bit 3=TxDrop
+  uint8_t  packetSeq;      // Byte 29:      Rolling 0..255 packet counter
+  uint8_t  verMajor;       // Byte 30:      Firmware Major version
+  uint8_t  verMinor;       // Byte 31:      Firmware Minor version
+  uint8_t  verPatch;       // Byte 32:      Firmware Patch version
+  uint8_t  reserved[3];    // Bytes 33..35: Explicit 4-byte alignment padding
 };
+static_assert(sizeof(SensorPayload) == 36, "Unexpected BLE payload layout");
 
 // Rolling 24-hour min/max trackers (reset at UTC/local midnight)
 struct DailyStats {
@@ -139,8 +140,8 @@ struct SystemFlags {
   volatile bool reqSetup     = false; // Set by CTRL_CMD_START_SETUP
   volatile bool transferDone = false; // Set when DWNLD or SETUP finishes
   volatile bool fault        = false; // Triggers transition to LoggerState::ERROR
-  volatile bool debugWoke    = false; // Set by GPIOTE_IRQHandler when D3 goes LOW
-  bool dumpEnabled           = false; // True while D3 switch is debounced LOW
+  volatile bool debugWoke    = false; // Set by GPIOTE_IRQHandler when D7 goes LOW
+  bool dumpEnabled           = false; // True while D7 switch is debounced LOW
 };
 
 // BLE connection & session watchdog state
@@ -169,7 +170,7 @@ struct RegSnapshot {
   bool     advRunning;
   bool     advStartResult;
   uint8_t  skipCycles;
-  uint32_t p0PinCnfDump;
+  uint32_t p1PinCnfDump;
   uint32_t gpioteIntenset;
   uint32_t nvicIspr0;
   uint32_t fpuFpscr;

@@ -302,13 +302,13 @@ static void triggerDfuReset() {
 static bool pairing_passkey_cb(uint16_t conn_handle, uint8_t const passkey[6], bool match_request) {
   (void)match_request;
 
-  // Reject unbonded pairing attempts immediately if magnet/jumper (D3 == LOW) is not active
+  // Reject unbonded pairing attempts immediately if magnet/jumper (D7 == LOW) is not active
   if (!sys.dumpEnabled) {
     Bluefruit.disconnect(conn_handle);
     return false;
   }
 
-  // In Provisioning Mode (D3 == LOW), evict oldest bond if 6 slots are full
+  // In Provisioning Mode (D7 == LOW), evict oldest bond if 6 slots are full
   evictOldestBondIfFull();
 
   if (sys.dumpEnabled) {
@@ -321,7 +321,7 @@ static void pairing_complete_cb(uint16_t conn_handle, uint8_t auth_status) {
   if (auth_status == BLE_GAP_SEC_STATUS_SUCCESS) {
     syncAndTouchLatestBond();
     if (!sys.dumpEnabled) {
-      // Field Mode (D3 == HIGH): Pre-bonded phone matched IRK ->
+      // Field Mode (D7 == HIGH): Pre-bonded phone matched IRK ->
       // auto-authenticate!
       ble.authenticated = true;
       updateBlePayloadAndNotify(payload);
@@ -445,13 +445,13 @@ static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
 static bool pairing_passkey_cb(uint16_t conn_handle, uint8_t const passkey[6], bool match_request) {
   (void)match_request;
 
-  // Reject unbonded pairing attempts immediately if magnet/jumper (D3 == LOW) is not active
+  // Reject unbonded pairing attempts immediately if magnet/jumper (D7 == LOW) is not active
   if (!sys.dumpEnabled) {
     Bluefruit.disconnect(conn_handle);
     return false;
   }
 
-  // In Provisioning Mode (D3 == LOW), evict oldest bond if 6 slots are full
+  // In Provisioning Mode (D7 == LOW), evict oldest bond if 6 slots are full
   evictOldestBondIfFull();
 
   if (sys.dumpEnabled) {
@@ -662,7 +662,7 @@ void manageBleAdvertisingAndSession() {
     }
   }
 
-  if (sys.dumpEnabled) return; // No timeout while magnet holds D3 == LOW
+  if (sys.dumpEnabled) return; // No timeout while magnet holds D7 == LOW
 
   uint32_t elapsed = millis() - ble.connectMs;
 

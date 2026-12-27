@@ -45,7 +45,7 @@ void registerSnapshot(int snapshotId, uint32_t timestamp) {
   s.advStartResult = ble.lastAdvOk;
   s.skipCycles     = ble.skipCycles;
 
-  s.p0PinCnfDump   = NRF_P0->PIN_CNF[DUMP_PORT_PIN];
+  s.p1PinCnfDump   = NRF_P1->PIN_CNF[DUMP_PORT_PIN];
   s.gpioteIntenset = NRF_GPIOTE->INTENSET;
   s.nvicIspr0      = NVIC->ISPR[0];
   s.fpuFpscr       = __get_FPSCR();
@@ -102,7 +102,7 @@ void printDebugReadings(uint32_t debugTimestampMs) {
                   s.advRunning, s.advStartResult, s.skipCycles,
                   s.sdEnabled, s.sdEvtPending,
                   s.powerResetReas, s.uart0Enable,
-                  s.p0PinCnfDump, s.gpioteIntenset, s.nvicIspr0, s.fpuFpscr);
+                  s.p1PinCnfDump, s.gpioteIntenset, s.nvicIspr0, s.fpuFpscr);
   }
   Serial.println("==============================\n");
 #endif
@@ -117,7 +117,8 @@ void printDumpReadings(const SensorPayload &p, uint32_t sampleTimestampMs, bool 
   if (epochNow > 0) Serial.print(epochNow);
   else              Serial.print("UNSYNCED");
 
-  Serial.printf("] AMB: %.2f C | DBP: %.2f C | R_dev: ", p.ambTemp, p.dbpTemp);
+  Serial.printf("] AMB: %.2f C | TOP: %.2f C | DBP: %.2f C | R_dev: ",
+                p.tmp102Temp, p.topTemp, p.dbpTemp);
   if (rDevValid) {
     Serial.printf("%.4f C/min\n", p.rDev);
   } else {
@@ -136,12 +137,12 @@ void printDumpReadings(const SensorPayload &p, uint32_t sampleTimestampMs, bool 
 // ============================================================================
 // ZERO-POWER PORT SENSE INTERRUPT & DUMP MODE MANAGEMENT
 // ============================================================================
-// Fires asynchronously when D3 reed switch pulls P0.29 LOW during deep sleep
+// Fires asynchronously when D7 reed switch pulls P1.12 LOW during deep sleep
 extern "C" void GPIOTE_IRQHandler(void) {
   if (NRF_GPIOTE->EVENTS_PORT) {
     NRF_GPIOTE->EVENTS_PORT = 0;
     // Disarm SENSE immediately in ISR to prevent interrupt storm while pin stays LOW
-    NRF_P0->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
+    NRF_P1->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
     sys.debugWoke = true;
 
     if (loopTaskHandle != NULL) {
@@ -152,11 +153,11 @@ extern "C" void GPIOTE_IRQHandler(void) {
   }
 }
 
-// Configures P0.29 DETECT signal (uses <0.1uA vs ~15uA for GPIOTE IN channel)
+// Configures P1.12 DETECT signal (zero-current wake sense)
 void armZeroPowerSenseWake() {
   pinMode(DUMP_PIN, INPUT_PULLUP);
-  NRF_P0->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
-  NRF_P0->PIN_CNF[DUMP_PORT_PIN] |= (GPIO_PIN_CNF_SENSE_Low << GPIO_PIN_CNF_SENSE_Pos);
+  NRF_P1->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
+  NRF_P1->PIN_CNF[DUMP_PORT_PIN] |= (GPIO_PIN_CNF_SENSE_Low << GPIO_PIN_CNF_SENSE_Pos);
 
   NRF_GPIOTE->EVENTS_PORT = 0;
   NRF_GPIOTE->INTENSET = GPIOTE_INTENSET_PORT_Msk;
@@ -168,7 +169,7 @@ void armZeroPowerSenseWake() {
 
 static void disarmZeroPowerSenseWake() {
   NRF_GPIOTE->INTENCLR = GPIOTE_INTENCLR_PORT_Msk;
-  NRF_P0->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
+  NRF_P1->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
   NRF_GPIOTE->EVENTS_PORT = 0;
 }
 
@@ -263,7 +264,7 @@ void configureHardwarePins() {
   pinMode(PIN_EXCITATION, OUTPUT);
   digitalWrite(PIN_EXCITATION, LOW); // Disable NTC divider bridge when idle
 
-  pinMode(PIN_AMB, INPUT);
+  pinMode(PIN_TOP, INPUT);
   pinMode(PIN_DBP, INPUT);
   pinMode(PIN_HALF_BIAS, INPUT);
 
@@ -273,7 +274,7 @@ void configureHardwarePins() {
   setLed(ALL_OFF);
 
   // Pull down floating Port 1 pins on XIAO nRF52840 to prevent input buffer leakage
-  uint8_t p1_unused[] = {11, 12, 13, 15};
+  uint8_t p1_unused[] = {11, 13, 15};
   for (uint8_t pin : p1_unused) {
     NRF_P1->PIN_CNF[pin] =
         (GPIO_PIN_CNF_DIR_Input << GPIO_PIN_CNF_DIR_Pos) |
