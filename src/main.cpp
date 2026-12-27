@@ -25,6 +25,8 @@ static uint32_t lastSlowSampleMs = 0;
 static bool firstSlowSampleDone  = false;
 static uint32_t lastFastSampleMs = 0;
 static bool firstFastSampleDone  = false;
+static uint32_t lastLogSampleMs  = 0;
+static bool firstLogSampleDone   = false;
 
 // ============================================================================
 // TABLE-DRIVEN FINITE STATE MACHINE
@@ -40,10 +42,10 @@ constexpr uint8_t stateBit(LoggerState s) {
 
 constexpr StateConfig STATE_TABLE[] = {
   /* BOOT  */ { 0,                     stateBit(LoggerState::LOG) | stateBit(LoggerState::DUMP) | stateBit(LoggerState::ERROR) },
-  /* LOG   */ { LOOP_INTERVAL_MS,   stateBit(LoggerState::READ) | stateBit(LoggerState::DUMP) | stateBit(LoggerState::ERROR) },
+  /* LOG   */ { FIELD_ADV_PERIOD_MS, stateBit(LoggerState::READ) | stateBit(LoggerState::DUMP) | stateBit(LoggerState::ERROR) },
   /* DUMP  */ { CONNECTED_INTERVAL_MS, stateBit(LoggerState::LOG) | stateBit(LoggerState::ERROR) },
   /* READ  */ { CONNECTED_INTERVAL_MS, stateBit(LoggerState::DWNLD) | stateBit(LoggerState::SETUP) | stateBit(LoggerState::LOG) | stateBit(LoggerState::ERROR) },
-  /* DWNLD */ { 50,                    stateBit(LoggerState::READ) | stateBit(LoggerState::LOG) | stateBit(LoggerState::ERROR) },
+  /* DWNLD */ { 10,                    stateBit(LoggerState::READ) | stateBit(LoggerState::LOG) | stateBit(LoggerState::ERROR) },
   /* SETUP */ { 100,                   stateBit(LoggerState::READ) | stateBit(LoggerState::LOG) | stateBit(LoggerState::ERROR) },
   /* ERROR */ { 0,                     0 }
 };
@@ -66,9 +68,19 @@ bool transitionTo(LoggerState nextState) {
     sys.reqDownload  = false;
     sys.reqSetup     = false;
     sys.transferDone = false;
+    sys.transferFailed = false;
+    if (sys.state == LoggerState::DWNLD) {
+      sys.downloadStarted = false;
+      cancelBleLogDownload();
+    }
   }
 
   sys.state = nextState;
+  if (nextState == LoggerState::DWNLD) {
+    sys.reqDownload = false;
+    sys.downloadStarted = false;
+    sys.transferFailed = false;
+  }
 
   // Ensure stale transfer flags are cleared if connection drops abruptly
   if (nextState == LoggerState::LOG) {
@@ -111,6 +123,14 @@ static bool runSensorCycle(uint32_t nowMs) {
     updateBlePayloadAndNotify(payload);
   }
 
+  if (!firstLogSampleDone ||
+      (uint32_t)(nowMs - lastLogSampleMs) >= FAST_SENSOR_INTERVAL_MS) {
+    if (logStorageAppend(payload, nowMs)) {
+      lastLogSampleMs = nowMs;
+      firstLogSampleDone = true;
+    }
+  }
+
   return didSlowSample;
 }
 
@@ -131,6 +151,9 @@ void setup() {
     enterDumpMode(true); // Enables UART0, starts Serial, & sets sys.dumpEnabled = true
   } else {
     //NRF_UART0->ENABLE = 0; 
+  }
+  if (!logStorageInit() && sys.dumpEnabled) {
+    Serial.println("Log storage initialization failed.");
   }
 
   // 3. Initialize I2C bus and SoftDevice BLE peripheral stack
@@ -225,18 +248,25 @@ void loop() {
     }
 
     // ------------------------------------------------------------------------
-    // DWNLD: Bulk log transfer to phone (sub-state of READ, 50ms cadence)
+    // DWNLD: Acknowledged log-block transfer to phone (10ms cadence)
     // ------------------------------------------------------------------------
     case LoggerState::DWNLD: {
-      if (!ble.connected) { transitionTo(LoggerState::LOG); break; }
+      if (!ble.connected) {
+        cancelBleLogDownload();
+        transitionTo(LoggerState::LOG);
+        break;
+      }
 
-      // TODO: Stream flash log chunks based on sys.downloadMode (0=All, 1=Since Sync)
-      // Set sys.transferDone = true once final chunk is acknowledged
+      if (!sys.downloadStarted) {
+        sys.downloadStarted = true;
+        beginBleLogDownload();
+      }
+      processBleLogDownload();
 
       manageBleAdvertisingAndSession();
 
       if (sys.transferDone) {
-        notifyBleCommandDone();
+        if (!sys.transferFailed) notifyBleCommandDone();
         transitionTo(LoggerState::READ);
       }
       break;

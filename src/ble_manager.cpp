@@ -13,9 +13,23 @@ static BLECharacteristic authChar =
     BLECharacteristic(0x5679); // Read (8B Nonce) + Write (8B Hash)
 static BLECharacteristic controlChar =
     BLECharacteristic(0x567A); // Write + Notify (Opcodes)
+static BLECharacteristic historyChar =
+    BLECharacteristic(0x567B); // Write block requests + Notify block chunks
 
 static char deviceName[20] = "Logger-0000";
 static uint8_t currentNonce[AUTH_NONCE_LEN] = {0};
+static bool historyTransferActive = false;
+static bool historyRequestPending = false;
+static bool historySendingBlock = false;
+static bool historyAwaitingAck = false;
+static bool historyAckPending = false;
+static uint16_t historyBlockCount = 0;
+static uint16_t historyBlockOrdinal = 0;
+static uint16_t historyRequestedOrdinal = 0;
+static uint8_t historyChunkIndex = 0;
+static uint8_t historyNotifyRetries = 0;
+static uint32_t historyLastActionMs = 0;
+static LogBlock1Hr historyBlock;
 
 // ============================================================================
 // LRU BOND TRACKER (6-SLOT IRK/BOND EVICTION MANAGER)
@@ -55,8 +69,8 @@ static void loadLruTable() {
     lruTable.count = 0;
 }
 
-// Reconciles lruTable against actual files in /adafruit/bond_prph and marks
-// newest bond
+// Reconciles the persisted LRU table against the bond files and appends any
+// newly discovered bonds as most recently used.
 static void syncAndTouchLatestBond() {
   InternalFS.begin();
   Adafruit_LittleFS_Namespace::File dir = InternalFS.open(BOND_DIR);
@@ -113,6 +127,32 @@ static void syncAndTouchLatestBond() {
     }
   }
   saveLruTable();
+}
+
+static bool touchBondForConnection(uint16_t conn_handle) {
+  BLEConnection *conn = Bluefruit.Connection(conn_handle);
+  if (conn == nullptr || !conn->bonded()) return false;
+
+  ble_gap_addr_t peer = conn->getPeerAddr();
+  char bondName[BOND_NAME_LEN];
+  snprintf(bondName, sizeof(bondName), "%02X%02X%02X%02X%02X%02X",
+           peer.addr[0], peer.addr[1], peer.addr[2],
+           peer.addr[3], peer.addr[4], peer.addr[5]);
+
+  syncAndTouchLatestBond();
+  for (uint8_t i = 0; i < lruTable.count; i++) {
+    if (strcmp(lruTable.names[i], bondName) != 0) continue;
+    if (i + 1 < lruTable.count) {
+      char touchedName[BOND_NAME_LEN];
+      memcpy(touchedName, lruTable.names[i], BOND_NAME_LEN);
+      memmove(lruTable.names[i], lruTable.names[i + 1],
+              (lruTable.count - i - 1) * BOND_NAME_LEN);
+      memcpy(lruTable.names[lruTable.count - 1], touchedName, BOND_NAME_LEN);
+      saveLruTable();
+    }
+    return true;
+  }
+  return false;
 }
 
 // Deletes the oldest bond file (index 0) from InternalFS to make room for Phone
@@ -380,6 +420,9 @@ static void auth_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
   (void)chr;
   if (verifyChallengeResponse(data, len)) {
     ble.authenticated = true;
+    if (!ble.bondTouched) {
+      ble.bondTouched = touchBondForConnection(conn_hdl);
+    }
     updateBlePayloadAndNotify(payload);
     generateAndPublishNonce();
     if (sys.dumpEnabled)
@@ -390,6 +433,27 @@ static void auth_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
     Bluefruit.disconnect(conn_hdl);
   }
 }
+
+static void history_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
+                             uint8_t *data, uint16_t len) {
+  (void)conn_hdl;
+  (void)chr;
+  if (!ble.authenticated || sys.state != LoggerState::DWNLD || len != 3 ||
+      data[0] != HISTORY_CMD_READ_BLOCK || !historyTransferActive ||
+      historyAwaitingAck || historySendingBlock || historyRequestPending) {
+    return;
+  }
+
+  const uint16_t ordinal =
+      static_cast<uint16_t>(data[1]) |
+      (static_cast<uint16_t>(data[2]) << 8);
+  if (ordinal != historyBlockOrdinal || ordinal >= historyBlockCount) return;
+
+  historyRequestedOrdinal = ordinal;
+  historyRequestPending = true;
+  historyLastActionMs = millis();
+}
+
 // Handles authenticated control commands from the mobile app
 static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
                              uint8_t *data, uint16_t len) {
@@ -410,10 +474,25 @@ static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
       memcpy(&syncedEpoch, &data[1], sizeof(uint32_t));
       baseEpochSec = syncedEpoch;
       baseSyncMs = millis();
+      logStorageOnTimeSync(syncedEpoch, baseSyncMs);
       lastDayIndex = baseEpochSec / 86400UL;
       if (sys.dumpEnabled) {
         Serial.print("Wall-clock synced to epoch: ");
         Serial.println(baseEpochSec);
+      }
+    }
+    break;
+  case CTRL_CMD_DWNLD_ACK:
+    if (len >= 3 && sys.state == LoggerState::DWNLD &&
+        historyTransferActive && historyAwaitingAck) {
+      const uint16_t ordinal =
+          static_cast<uint16_t>(data[1]) |
+          (static_cast<uint16_t>(data[2]) << 8);
+      if (ordinal == historyBlockOrdinal) {
+        historyAckPending = true;
+        historyAwaitingAck = false;
+        historyBlockOrdinal++;
+        historyLastActionMs = millis();
       }
     }
     break;
@@ -462,7 +541,7 @@ static bool pairing_passkey_cb(uint16_t conn_handle, uint8_t const passkey[6], b
 
 static void pairing_complete_cb(uint16_t conn_handle, uint8_t auth_status) {
   if (auth_status == BLE_GAP_SEC_STATUS_SUCCESS) {
-    syncAndTouchLatestBond();
+    ble.bondTouched = touchBondForConnection(conn_handle);
     if (!sys.dumpEnabled) {
       ble.authenticated = true;
       updateBlePayloadAndNotify(payload);
@@ -475,6 +554,7 @@ static void pairing_complete_cb(uint16_t conn_handle, uint8_t auth_status) {
 static void connect_callback(uint16_t conn_handle) {
   ble.connected      = true;
   ble.authenticated  = false;
+  ble.bondTouched    = false;
   ble.oneMinWarnSent = false;
   ble.connHandle     = conn_handle;
   ble.connectMs      = millis();
@@ -498,6 +578,9 @@ static void data_read_authorize_cb(uint16_t conn_hdl, BLECharacteristic* chr, bl
   BLEConnection* conn = Bluefruit.Connection(conn_hdl);
   if (!sys.dumpEnabled && conn != nullptr && conn->secured()) {
     ble.authenticated = true;
+    if (!ble.bondTouched) {
+      ble.bondTouched = touchBondForConnection(conn_hdl);
+    }
   }
 
   ble_gatts_rw_authorize_reply_params_t reply = { .type = BLE_GATTS_AUTHORIZE_TYPE_READ };
@@ -570,6 +653,11 @@ void setupBLE() {
   controlChar.setMaxLen(64);
   controlChar.setWriteCallback(control_write_cb);
   controlChar.begin();
+  historyChar.setProperties(CHR_PROPS_WRITE | CHR_PROPS_NOTIFY);
+  historyChar.setPermission(SECMODE_ENC_WITH_MITM, SECMODE_ENC_WITH_MITM);
+  historyChar.setMaxLen(3 + HISTORY_CHUNK_DATA_BYTES);
+  historyChar.setWriteCallback(history_write_cb);
+  historyChar.begin();
   // Configure primary advertising packet
   Bluefruit.Advertising.clearData();
   Bluefruit.ScanResponse.clearData();
@@ -614,11 +702,153 @@ void notifyBleCommandDone() {
   }
 }
 
+static void finishHistoryTransfer(bool failed, uint8_t errorCode = 0) {
+  logStorageEndRead();
+  historyTransferActive = false;
+  historyRequestPending = false;
+  historySendingBlock = false;
+  historyAwaitingAck = false;
+  historyAckPending = false;
+  ble.connectMs = millis();
+  ble.oneMinWarnSent = false;
+  if (failed) {
+    const uint8_t status[2] = {CTRL_STATUS_DWNLD_ERROR, errorCode};
+    if (ble.connected && controlChar.notifyEnabled(ble.connHandle)) {
+      controlChar.notify(status, sizeof(status));
+    }
+    sys.transferFailed = true;
+  }
+  sys.transferDone = true;
+}
+
+void beginBleLogDownload() {
+  sys.transferDone = false;
+  sys.transferFailed = false;
+  historyTransferActive = false;
+  historyRequestPending = false;
+  historySendingBlock = false;
+  historyAwaitingAck = false;
+  historyAckPending = false;
+
+  if (!ble.connected || !ble.authenticated || sys.downloadMode != 0) {
+    finishHistoryTransfer(true, sys.downloadMode == 0
+                                   ? HISTORY_ERR_STORAGE
+                                   : HISTORY_ERR_MODE);
+    return;
+  }
+  if (!logStorageFlushPartial() || !logStorageIsHealthy()) {
+    finishHistoryTransfer(true, HISTORY_ERR_STORAGE);
+    return;
+  }
+
+  historyBlockCount = logStorageBlockCount();
+  if (!logStorageBeginRead()) {
+    finishHistoryTransfer(true, HISTORY_ERR_STORAGE);
+    return;
+  }
+
+  const uint8_t status[3] = {
+      CTRL_STATUS_DWNLD_COUNT,
+      static_cast<uint8_t>(historyBlockCount),
+      static_cast<uint8_t>(historyBlockCount >> 8)};
+  if (!controlChar.notifyEnabled(ble.connHandle) ||
+      !controlChar.notify(status, sizeof(status))) {
+    finishHistoryTransfer(true, HISTORY_ERR_NOTIFY);
+    return;
+  }
+
+  if (historyBlockCount == 0) {
+    finishHistoryTransfer(false);
+    return;
+  }
+
+  historyBlockOrdinal = 0;
+  historyChunkIndex = 0;
+  historyNotifyRetries = 0;
+  historyLastActionMs = millis();
+  historyTransferActive = true;
+}
+
+void processBleLogDownload() {
+  if (!historyTransferActive) return;
+  if (!ble.connected || !ble.authenticated) {
+    finishHistoryTransfer(true, HISTORY_ERR_NOTIFY);
+    return;
+  }
+  if ((uint32_t)(millis() - historyLastActionMs) > 20000UL) {
+    finishHistoryTransfer(true, HISTORY_ERR_NOTIFY);
+    return;
+  }
+
+  if (historyAckPending) {
+    historyAckPending = false;
+    if (historyBlockOrdinal >= historyBlockCount) {
+      finishHistoryTransfer(false);
+      return;
+    }
+    historyLastActionMs = millis();
+  }
+
+  if (historyRequestPending) {
+    historyRequestPending = false;
+    if (historyRequestedOrdinal != historyBlockOrdinal ||
+        !logStorageReadBlock(historyBlockOrdinal, historyBlock)) {
+      finishHistoryTransfer(true, HISTORY_ERR_READ);
+      return;
+    }
+    historyChunkIndex = 0;
+    historyNotifyRetries = 0;
+    historySendingBlock = true;
+  }
+
+  if (!historySendingBlock ||
+      (uint32_t)(millis() - historyLastActionMs) < 10UL) {
+    return;
+  }
+
+  uint8_t chunk[3 + HISTORY_CHUNK_DATA_BYTES];
+  chunk[0] = static_cast<uint8_t>(historyBlockOrdinal);
+  chunk[1] = static_cast<uint8_t>(historyBlockOrdinal >> 8);
+  chunk[2] = historyChunkIndex;
+  memcpy(chunk + 3,
+         historyBlock.bytes +
+             static_cast<size_t>(historyChunkIndex) * HISTORY_CHUNK_DATA_BYTES,
+         HISTORY_CHUNK_DATA_BYTES);
+
+  if (!historyChar.notifyEnabled(ble.connHandle) ||
+      !historyChar.notify(chunk, sizeof(chunk))) {
+    if (++historyNotifyRetries >= 8) {
+      finishHistoryTransfer(true, HISTORY_ERR_NOTIFY);
+    }
+    return;
+  }
+
+  historyNotifyRetries = 0;
+  historyLastActionMs = millis();
+  historyChunkIndex++;
+  if (historyChunkIndex >= HISTORY_CHUNK_COUNT) {
+    historySendingBlock = false;
+    historyAwaitingAck = true;
+  }
+}
+
+void cancelBleLogDownload() {
+  if (historyTransferActive || historyAwaitingAck || historySendingBlock) {
+    logStorageEndRead();
+  }
+  historyTransferActive = false;
+  historyRequestPending = false;
+  historySendingBlock = false;
+  historyAwaitingAck = false;
+  historyAckPending = false;
+}
+
 // ============================================================================
 // FIXED TWO-MODE ADVERTISING MANAGER (ZERO DRIFT & TRUE ~3uA SLEEP)
 // ============================================================================
 void manageBleAdvertisingAndSession() {
   static bool wasProvisioningMode = false;
+  static uint32_t lastFieldBurstMs = 0;
 
   // --------------------------------------------------------------------------
   // BRANCH A: DISCONNECTED
@@ -627,29 +857,42 @@ void manageBleAdvertisingAndSession() {
 #ifdef DEBUG
     setLed(BLUE_LED);
 #endif
-  if (!ble.connected) {
     if (sys.dumpEnabled != wasProvisioningMode) {
       if (Bluefruit.Advertising.isRunning()) Bluefruit.Advertising.stop();
       wasProvisioningMode = sys.dumpEnabled;
+      if (!sys.dumpEnabled) {
+        lastFieldBurstMs = millis() - FIELD_ADV_PERIOD_MS;
+      }
     }
 
-    if (ble.skipCycles > 0 && !sys.dumpEnabled) {
+    if (sys.dumpEnabled) {
+      if (!Bluefruit.Advertising.isRunning()) {
+        Bluefruit.Advertising.setInterval(ADV_INT_PROVISIONING, ADV_INT_PROVISIONING);
+        Bluefruit.Advertising.setFastTimeout(0);
+        ble.lastAdvOk = Bluefruit.Advertising.start(0);
+      }
+      return;
+    }
+
+    if (ble.skipCycles > 0) {
       ble.skipCycles--;
       return;
     }
 
     if (!Bluefruit.Advertising.isRunning()) {
-      uint16_t advInterval = sys.dumpEnabled ? ADV_INT_PROVISIONING : ADV_INT_FIELD_SLOW;
-      Bluefruit.Advertising.setFastTimeout(0); // Never drop or stop advertising
-      Bluefruit.Advertising.setInterval(advInterval, advInterval);
-      ble.lastAdvOk = Bluefruit.Advertising.start(0);
+      uint32_t nowMs = millis();
+      if (lastFieldBurstMs == 0 ||
+          (uint32_t)(nowMs - lastFieldBurstMs) >= FIELD_ADV_PERIOD_MS) {
+        Bluefruit.Advertising.setInterval(ADV_INT_FIELD_BURST, ADV_INT_FIELD_BURST);
+        Bluefruit.Advertising.setFastTimeout(0);
+        ble.lastAdvOk = Bluefruit.Advertising.start(FIELD_ADV_TIMEOUT_SEC);
+        lastFieldBurstMs = nowMs;
+      }
     }
-
-    
     return;
   }
+
   setLed(ALL_OFF);
-}
 
   // --------------------------------------------------------------------------
   // BRANCH B: CONNECTED -> Auto-auth check (Field Mode) & Session Timeouts
@@ -657,12 +900,20 @@ void manageBleAdvertisingAndSession() {
   if (!sys.dumpEnabled && !ble.authenticated) {
     BLEConnection* conn = Bluefruit.Connection(ble.connHandle);
     if (conn != nullptr && conn->secured()) {
+      if (!ble.bondTouched) {
+        ble.bondTouched = touchBondForConnection(ble.connHandle);
+      }
       ble.authenticated = true;
       updateBlePayloadAndNotify(payload);
     }
   }
 
   if (sys.dumpEnabled) return; // No timeout while magnet holds D7 == LOW
+  if (historyTransferActive) {
+    ble.connectMs = millis();
+    ble.oneMinWarnSent = false;
+    return;
+  }
 
   uint32_t elapsed = millis() - ble.connectMs;
 

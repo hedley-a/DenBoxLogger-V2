@@ -94,8 +94,8 @@ All multi-byte integers are **Little-Endian**. To exceed **2 years of local stor
 | Minute Slot | Byte 1 (Bits `15..8`) | Byte 0 (Bits `7..0`) | Field Encoding & Resolution |
 | :--- | :--- | :--- | :--- |
 | **Minute 0** | `[15:11]` Occupancy (5b signed)<br>`[10:8]` `DBP[9:7]` (3b) | `[7]` **`SYNC = 1`**<br>`[6:0]` `DBP[6:0]` (7b) | • **`DBP` (10b unsigned):** `-40.0°C` to `+60.0°C` @ `0.1°C` (`0..1000`; `1023` = Fault)<br>• **`Occupancy` (5b signed):** `-16..+15` Joyce confidence score (`-10..+10`) |
-| **Minute 1** | `[15:8]` `AMB` Delta (8b signed) | `[7]` **`SYNC = 0`**<br>`[6:0]` `DBP` Delta (7b signed) | • **`AMB - DBP` (8b signed):** `-25.4°C` to `+25.4°C` @ `0.2°C` (`-127..+127`; `-128` = Fault)<br>• **`DBP` Delta vs Min 0 (7b signed):** `-6.4°C` to `+6.3°C` @ `0.1°C` (`-64..+63`) |
-| **Minute 2** | `[15:8]` `TOP` Delta (8b signed) | `[7]` **`SYNC = 0`**<br>`[6:0]` `DBP` Delta (7b signed) | • **`TOP - DBP` (8b signed):** `-25.4°C` to `+25.4°C` @ `0.2°C` (`-127..+127`; `-128` = Fault)<br>• **`DBP` Delta vs Min 1 (7b signed):** `-6.4°C` to `+6.3°C` @ `0.1°C` (`-64..+63`) |
+| **Minute 1** | `[15:8]` `AMB - DBP0` Delta (8b signed) | `[7]` **`SYNC = 0`**<br>`[6:0]` `DBP` Delta (7b signed) | • **`AMB - DBP0` (8b signed):** `-25.4°C` to `+25.4°C` @ `0.2°C` (`-127..+127`; `-128` = Fault)<br>• **`DBP` Delta vs Min 0 (7b signed):** `-6.4°C` to `+6.3°C` @ `0.1°C` (`-64..+63`) |
+| **Minute 2** | `[15:8]` `TOP - DBP0` Delta (8b signed) | `[7]` **`SYNC = 0`**<br>`[6:0]` `DBP` Delta (7b signed) | • **`TOP - DBP0` (8b signed):** `-25.4°C` to `+25.4°C` @ `0.2°C` (`-127..+127`; `-128` = Fault)<br>• **`DBP` Delta vs Min 1 (7b signed):** `-6.4°C` to `+6.3°C` @ `0.1°C` (`-64..+63`) |
 | **Minute 3** | `[15:12]` `frame_cnt` (`0..14`)<br>`[11:8]` System Error Flags (4b) | `[7]` **`SYNC = 0`**<br>`[6:0]` `DBP` Delta (7b signed) | • **`frame_cnt` (4b):** Rolling superframe index `0..14` (pinpoints exact 4-min slot)<br>• **`Error Flags` (4b):** `0x08` `ERR_BROWNOUT`, `0x04` `ERR_WATCHDOG`, `0x02` `ERR_FLASH`, `0x01` `ERR_CLOCK_BLE` *(never `0xF`)*<br>• **`DBP` Delta vs Min 2 (7b signed):** `-6.4°C` to `+6.3°C` @ `0.1°C` (`-64..+63`) |
 
 > **Why `0xFFFF` Unwritten-Flash Detection Works Natively:** Erased NOR flash reads `0xFFFF`. Because `SYNC` (Bit 7) is `0` in Minutes 1–3, and Minute 0 never simultaneously hits `Occupancy = -1` and `DBP >= +49.6°C`, `0xFFFF` is an impossible valid sample—allowing instant detection of partial RAM flushes or interrupted flash writes without per-frame CRC overhead.
@@ -105,7 +105,7 @@ Two 128-byte blocks pack cleanly into each 256-byte QSPI flash page (`32` blocks
 
 | Offset | Size | Field | Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `0x00` | 1 B | `magic_batt` | `uint8_t` | Upper 5 bits = `0xA0` sync magic; Lower 3 bits = `batt_idx` (`0..7` $\rightarrow$ `100, 90, 30, 25, 20, 15, 10, 5%`). |
+| `0x00` | 1 B | `magic_batt` | `uint8_t` | Upper 5 bits = `0xA0` sync magic; lower 3 bits = `batt_idx` (`0..7` $\rightarrow$ `100, 90, 30, 25, 20, 15, 10, 5%`). Firmware maps its live 0/10/25/50/80/95/100% levels to the nearest defined block bucket. |
 | `0x01` | 1 B | `sys_summary` | `uint8_t` | OR'd system error flags across the hour (`Bits [3:0]`) + `session_id` / status (`Bits [7:4]`). |
 | `0x02` | 2 B | `batt_hours` | `uint16_t` | Cumulative runtime hours on current battery (`0..65,535 hrs` = `7.48 years` odometer for 4-yr swap). |
 | `0x04` | 4 B | `timestamp` | `uint32_t` | Unix epoch (UTC seconds) at Minute 0 of the hour (`0xFFFFFFFF` if unanchored after hard power loss). |
@@ -130,13 +130,14 @@ Two 128-byte blocks pack cleanly into each 256-byte QSPI flash page (`32` blocks
 
 ### 5.1 Connection & Advertising State Machine
 
-• Multi-Central Support: Initialize Bluefruit.begin(3, 0) to allow up to 3 simultaneous connections (e.g., ESP32 Gateway + Lead Technician phone + Assistant phone) and store up to 8 BLE bonds (SECMODE_ENC_WITH_MITM, LE Secure Connections, 6-digit static passkey).
+• Multi-Central Support: Initialize Bluefruit.begin(3, 0) to allow up to 3 simultaneous connections (e.g., ESP32 Gateway + Lead Technician phone + Assistant phone) and store up to 6 BLE bonds with least-recently-used eviction (SECMODE_ENC_WITH_MITM, LE Secure Connections, 6-digit static passkey).
 • Three Operational Modes:
-	1. Normal Field Mode (D7 == HIGH, Bonded): Low-duty-cycle advertising (20,000 ms interval, ~2–3 µA radio average). Pre-bonded devices auto-connect and encrypt via AES-CCM within 10–20 seconds with zero PIN prompt.
+	1. Normal Field Mode (D7 == HIGH, Bonded): Advertise for 1 second at 200 ms intervals every 20 seconds. Pre-bonded devices auto-connect and encrypt via AES-CCM.
 	2. App-Driven Provisioning Mode: An already-bonded operator writes 0x01 to the Provisioning Control characteristic to open a 5-minute fast-advertising window (100 ms). Inside connect_callback(), if active and connected() < 3, immediately restart advertising so additional field devices can pair concurrently.
-	3. Magnetic Switch Fallback (D7 == LOW):
-		• Tap / Boot (D7 == LOW): Wakes immediately into the 5-minute fast-advertising pairing window (and enables USB CDC Serial if booted low).
-		• Long Hold (D7 == LOW > 8 s): Calls Bluefruit.Security.clearBonds() (or LRU bond eviction if bond table is full).
+	3. Magnetic Switch Fallback (D7 / P1.12 active-low):
+		• Hold LOW continuously for more than 1 second to start continuous 100 ms pairing advertising.
+		• When the magnet is removed, stop provisioning advertising promptly and return to the 1-second field bursts every 20 seconds.
+		• Magnet holds never clear bonds. Keep six bonds and evict the least-recently-used entry when full.
 
 ### 5.2 GATT Service & Characteristic Map
 
@@ -144,9 +145,11 @@ Two 128-byte blocks pack cleanly into each 256-byte QSPI flash page (`32` blocks
 Characteristic	Size	Properties & Security	Consumer	Behavior & Packet Framing
 1. Hourly Page	256 B (chunked $\le 128$ B)	Notify (ENC_WITH_MITM)	ESP32 Gateway	Streams unacknowledged 256-byte pages (0x00..0xFF).
 2. Gateway ACK	1 B	Write (ENC_WITH_MITM)	ESP32 Gateway	Gateway writes 0x01 only after CRC16 passes and MQTT publish succeeds, advancing the gateway read pointer. (PWA never writes here).
-3. Live Snapshot	16 B	Read / Notify (ENC_WITH_MITM)	Web Bluetooth PWA	Real-time DBP, TOP, AMB, %RH, occ_flags, battery_mv, uptime_mins, and last_page_idx.
-4. History Browser	256 B (chunked $\le 128$ B)	Write + Notify (ENC_WITH_MITM)	Web Bluetooth PWA	Phone writes 2-byte page index (or delta watermark); XIAO streams requested pages in 2 × 128-byte chunks to that conn_handle (ensuring iOS Bluefy MTU compatibility).
-5. Provisioning Control	1 B	Write (ENC_WITH_MITM)	Web Bluetooth PWA	Bonded operator writes 0x01 to open 5-min multi-device pairing (0x00 to close early).
+3. Live Snapshot (0x5678)	36 B	Read + Notify (ENC_WITH_MITM)	Web Bluetooth PWA	Real-time TOP, DBP, derivative, VBAT, TMP102, uptime, RSSI, flags, sequence, and firmware version.
+4. Control (0x567A)	64 B max	Write + Notify (ENC_WITH_MITM)	Web Bluetooth PWA	Time sync, +5-minute session, download start, per-block ACK, status/count, and completion opcodes.
+5. History Transfer (0x567B)	19 B notify / 3 B request	Write + Notify (ENC_WITH_MITM)	Web Bluetooth PWA	Request `[0x01, block_index_u16_le]`; receive each 128-byte block as eight 19-byte notifications `[block_index_u16_le, chunk_index, 16 data bytes]`; ACK each complete block with control opcode `0x09`. Control status `0x0A` carries the block count; `0x0B` reports an error. Current PWA downloads all blocks and exports CSV.
+
+The hourly QSPI ring uses 16,384 128-byte slots. The active RAM block is committed when full or when a download starts; erased-sector rotation and a two-copy LittleFS metadata journal protect slot allocation. The shared Browser automation context does not expose `navigator.bluetooth`; diagnose browser BLE on the operator's supported Chrome/Bluefy installation instead.
 
 5.2 GATT Service & Characteristic MapExport to Sheets
 
@@ -183,14 +186,14 @@ Characteristic	Size	Properties & Security	Consumer	Behavior & Packet Framing
 
 ### Phase 4: BLE Multi-Central Security & Gateway Sync
 
-• 4.1 Static Passkey & Multi-Bonding: Verify SECMODE_ENC_WITH_MITM blocks unauthenticated clients, stores up to 8 bonds across deep sleep, and handles iOS/Android RPA MAC randomization via IRK.
-• 4.2 App-Driven Provisioning & D7 Fallback: Test writing 0x01 to Provisioning Control to pair a second/third device concurrently, and test D7 > 8 s bond wipe.
+• 4.1 Static Passkey & Multi-Bonding: Verify SECMODE_ENC_WITH_MITM blocks unauthenticated clients, stores up to 6 bonds across deep sleep with LRU eviction, and handles iOS/Android RPA MAC randomization via IRK.
+• 4.2 App-Driven Provisioning & D7 Fallback: Test writing 0x01 to Provisioning Control to pair a second/third device concurrently; verify D7 LOW must be held for >1 second for continuous pairing advertising, removal restores field bursts, and the least-recently-used bond is evicted when all six slots are full.
 • 4.3 ESP32-S3 Gateway Integration: Verify hourly wake-up sync, CRC16 validation, MQTT JSON publish (denbox/page), SNTP time-sync write-back, and 0x01 Gateway ACK pointer advance.
 
 ### Phase 5: Offline Web Bluetooth PWA (/docs/index.html)
 
-• 5.1 Single-File Offline PWA: Build /docs/index.html with Service Worker caching, navigator.storage.persist(), and 128-byte chunk reassembly (tested on Android Chrome and iOS Bluefy).
-• 5.2 Unpacker, Charts, & Export: Implement DataView decoder for Live Snapshot and History Browser, backward timestamp anchoring for 0xFFFFFFFF sessions, uPlot time-series visualization, and navigator.share / 1M-row-split CSV export.
+• 5.1 Single-File Offline PWA: `/docs/index.html` connects over Web Bluetooth, receives 128-byte log blocks in eight 16-byte data chunks, and reports progress/errors.
+• 5.2 Unpacker & Export: Decode the 128-byte block layout, ACK each block, and export received minute records as CSV. Timestamps remain blank for unanchored blocks (`0xFFFFFFFF`).
 
 ---
 
@@ -210,7 +213,7 @@ function decodeLogBlock128(buffer, phoneSyncEpoch, deviceUptimeMins) {
   if ((magicBatt & 0xF8) !== 0xA0) {
     throw new Error(`Invalid block magic: 0x${magicBatt.toString(16)}`);
   }
-  const battLookup =;
+  const battLookup = [100, 90, 30, 25, 20, 15, 10, 5];
   const battPct    = battLookup[magicBatt & 0x07];
   const sysSummary = view.getUint8(0x01);
   const battHours  = view.getUint16(0x02, true);
@@ -261,8 +264,8 @@ function decodeLogBlock128(buffer, phoneSyncEpoch, deviceUptimeMins) {
     const dbp2 = isFault ? null : Number((dbp1 + dDbp2 * 0.1).toFixed(1));
     const dbp3 = isFault ? null : Number((dbp2 + dDbp3 * 0.1).toFixed(1));
 
-    const amb = (isFault || rawAmb === -128) ? null : Number((dbp0 + rawAmb * 0.2).toFixed(1));
-    const top = (isFault || rawTop === -128) ? null : Number((dbp0 + rawTop * 0.2).toFixed(1));
+    const amb = (isFault || rawAmb === -128) ? null : Number((dbp1 + rawAmb * 0.2).toFixed(1));
+    const top = (isFault || rawTop === -128) ? null : Number((dbp2 + rawTop * 0.2).toFixed(1));
 
     const dbpSeries = [dbp0, dbp1, dbp2, dbp3];
     for (let m = 0; m < 4; m++) {

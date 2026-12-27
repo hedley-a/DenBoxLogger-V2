@@ -9,3 +9,11 @@ in the development cycle.
 
 More information about PlatformIO Unit Testing:
 - https://docs.platformio.org/en/latest/advanced/unit-testing/index.html
+
+The standalone 128-byte format checks can also be run on the host:
+
+```sh
+g++ -std=c++11 -Wall -Wextra -Werror test/log_format_test.cpp -o /tmp/dbl-log-format-test
+/tmp/dbl-log-format-test
+rm /tmp/dbl-log-format-test
+```

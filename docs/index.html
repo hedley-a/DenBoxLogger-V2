@@ -10,7 +10,7 @@ Aligned to version 0.2.1 of the firmware.
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DBL-ver.0.2.1</title>
+  <title>DBL-ver.0.2.2</title>
   <style>
     :root {
       --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8;
@@ -41,6 +41,7 @@ Aligned to version 0.2.1 of the firmware.
     .card .label { font-size: 0.85rem; color: var(--muted); margin-bottom: 0.4rem; }
     .card .value { font-size: 1.65rem; font-weight: 700; font-variant-numeric: tabular-nums; }
     .card .sub { font-size: 0.85rem; color: var(--accent); margin-top: 0.25rem; }
+    #downloadProgress { width: 100%; margin-top: 0.75rem; }
     dialog { background: var(--card); color: var(--text); border: 1px solid #475569; border-radius: 0.75rem; padding: 1.5rem; max-width: 400px; width: 90%; }
     dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
     .modal-actions { display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 1rem; }
@@ -68,6 +69,12 @@ Aligned to version 0.2.1 of the firmware.
     <button id="btnDownload" class="secondary" disabled>Download Logs</button>
     <button id="btnConfig" class="secondary" disabled>Config</button>
     <button id="btnDisconnect" class="danger" disabled>Disconnect</button>
+  </div>
+
+  <div class="card" id="downloadPanel" hidden style="margin-bottom:1rem;">
+    <div class="label">Log download</div>
+    <div id="downloadStatus">Idle</div>
+    <progress id="downloadProgress" max="1" value="0"></progress>
   </div>
 
   <div class="grid">
@@ -113,7 +120,7 @@ Aligned to version 0.2.1 of the firmware.
 </dialog>
 
 <script>
-  const DASHBOARD_VER = "0.2.1";
+  const DASHBOARD_VER = "0.2.2";
   document.title = `DBL-ver.${DASHBOARD_VER}`;
   document.querySelector("h1").textContent = `DBL-ver.${DASHBOARD_VER}`;
 
@@ -121,6 +128,7 @@ Aligned to version 0.2.1 of the firmware.
   const DATA_UUID    = 0x5678;
   const AUTH_UUID    = 0x5679;
   const CTRL_UUID    = 0x567A;
+  const HISTORY_UUID = 0x567B;
 
   const CTRL_CMD_EXTEND_5MIN  = 0x01;
   const CTRL_STATUS_WARN_1MIN = 0x02;
@@ -128,14 +136,22 @@ Aligned to version 0.2.1 of the firmware.
   const CTRL_CMD_START_DWNLD  = 0x05;
   const CTRL_CMD_START_SETUP  = 0x06;
   const CTRL_STATUS_CMD_DONE  = 0x07;
+  const CTRL_CMD_DWNLD_ACK    = 0x09;
+  const CTRL_STATUS_DWNLD_COUNT = 0x0A;
+  const CTRL_STATUS_DWNLD_ERROR = 0x0B;
+  const HISTORY_CMD_READ_BLOCK = 0x01;
+  const HISTORY_CHUNK_BYTES = 16;
+  const HISTORY_CHUNK_COUNT = 8;
 
   const BATT_PCT_MAP = new Uint8Array([0, 10, 25, 50, 80, 95, 100]);
+  const LOG_BATT_PCT_MAP = new Uint8Array([100, 90, 30, 25, 20, 15, 10, 5]);
 
-  let bleDevice = null, dataChar = null, authChar = null, ctrlChar = null;
+  let bleDevice = null, dataChar = null, authChar = null, ctrlChar = null, historyChar = null;
   let lastSeq = null;
   let rxMissedPackets = 0;
   let autoScanAbort = null;
   let isConnecting = false;
+  let downloadState = null;
 
   const el = (id) => document.getElementById(id);
 
@@ -191,7 +207,8 @@ Aligned to version 0.2.1 of the firmware.
 
     el("btnConnect").disabled    = connected;
     el("btnExtend").disabled     = !connected;
-    el("btnDownload").disabled   = !connected;
+    el("btnDownload").disabled   = !connected || !historyChar;
+    el("btnDownload").title      = historyChar ? "" : "Logger firmware update required for history download";
     el("btnConfig").disabled     = !connected;
     el("btnDisconnect").disabled = !connected;
 
@@ -318,10 +335,247 @@ Aligned to version 0.2.1 of the firmware.
     el("valLinkStat").textContent = `Quality: ${quality} | Up: ${formatUptime(p.uptimeSec)} | Errors: ${errText}`;
   }
 
+  function setDownloadStatus(message, progress = null, total = null) {
+    const panel = el("downloadPanel");
+    panel.hidden = false;
+    el("downloadStatus").textContent = message;
+    if (total !== null) {
+      el("downloadProgress").max = Math.max(total, 1);
+      el("downloadProgress").value = progress ?? 0;
+    }
+  }
+
+  function signExtend(value, bits) {
+    const shift = 32 - bits;
+    return (value << shift) >> shift;
+  }
+
+  function decodeLogBlock128(input) {
+    const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+    if (bytes.byteLength !== 128) throw new Error(`Expected 128 bytes, got ${bytes.byteLength}`);
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const magicBatt = view.getUint8(0);
+    if ((magicBatt & 0xF8) !== 0xA0) throw new Error("Invalid block magic");
+
+    const batteryLevel = magicBatt & 0x07;
+    const batteryPercent = LOG_BATT_PCT_MAP[batteryLevel] ?? 0;
+    const sysSummary = view.getUint8(1);
+    const battHours = view.getUint16(2, true);
+    const blockEpoch = view.getUint32(4, true);
+    const records = [];
+
+    for (let sf = 0; sf < 15; sf++) {
+      const offset = 8 + sf * 8;
+      const words = [
+        view.getUint16(offset, true),
+        view.getUint16(offset + 2, true),
+        view.getUint16(offset + 4, true),
+        view.getUint16(offset + 6, true)
+      ];
+      if (words[0] === 0xFFFF) break;
+      if ((words[0] & 0x0080) === 0) throw new Error(`Superframe ${sf} SYNC bit missing`);
+      for (let minute = 1; minute < 4; minute++) {
+        if (words[minute] !== 0xFFFF && (words[minute] & 0x0080) !== 0) {
+          throw new Error(`Superframe ${sf} minute ${minute} SYNC bit invalid`);
+        }
+      }
+
+      const rawDbp0 = (((words[0] >> 8) & 0x07) << 7) | (words[0] & 0x7F);
+      const occupancy = signExtend((words[0] >> 11) & 0x1F, 5);
+      const dbp = [rawDbp0 === 1023 ? null : Number((rawDbp0 * 0.1 - 40).toFixed(1))];
+      for (let minute = 1; minute < 4; minute++) {
+        const word = words[minute];
+        if (word === 0xFFFF || dbp[minute - 1] === null) {
+          dbp.push(null);
+          continue;
+        }
+        const delta = signExtend(word & 0x7F, 7);
+        dbp.push(Number((dbp[minute - 1] + delta * 0.1).toFixed(1)));
+      }
+
+      const ambRaw = words[1] === 0xFFFF ? -128 : signExtend(words[1] >> 8, 8);
+      const topRaw = words[2] === 0xFFFF ? -128 : signExtend(words[2] >> 8, 8);
+      const amb = ambRaw === -128 || dbp[0] === null
+        ? null : Number((dbp[0] + ambRaw * 0.2).toFixed(1));
+      const top = topRaw === -128 || dbp[0] === null
+        ? null : Number((dbp[0] + topRaw * 0.2).toFixed(1));
+      const frameWord = words[3];
+      const frameCount = frameWord === 0xFFFF ? sf : ((frameWord >> 12) & 0x0F);
+      if (frameCount > 14) throw new Error(`Invalid frame counter ${frameCount}`);
+      const sysFlags = frameWord === 0xFFFF ? (sysSummary & 0x0F) : ((frameWord >> 8) & 0x0F);
+
+      for (let minute = 0; minute < 4; minute++) {
+        if (minute > 0 && words[minute] === 0xFFFF) continue;
+        const timestamp = blockEpoch === 0xFFFFFFFF
+          ? null : new Date((blockEpoch + (frameCount * 4 + minute) * 60) * 1000);
+        records.push({
+          timestamp,
+          dbp: dbp[minute],
+          amb,
+          top,
+          occupancy,
+          sysFlags,
+          batteryPercent,
+          battHours,
+          sysSummary
+        });
+      }
+    }
+    return records;
+  }
+
+  function requestHistoryBlock(ordinal) {
+    const request = new Uint8Array([
+      HISTORY_CMD_READ_BLOCK,
+      ordinal & 0xFF,
+      (ordinal >> 8) & 0xFF
+    ]);
+    return historyChar.writeValue(request);
+  }
+
+  function appendCsvRecords(records) {
+    for (const record of records) {
+      const timestamp = record.timestamp ? record.timestamp.toISOString() : "";
+      downloadState.csvRows.push([
+        timestamp,
+        record.dbp ?? "",
+        record.amb ?? "",
+        record.top ?? "",
+        record.occupancy,
+        record.sysFlags,
+        record.batteryPercent,
+        record.battHours
+      ].join(","));
+      downloadState.recordCount++;
+      if (downloadState.csvRows.length === 1000) {
+        downloadState.csvParts.push(downloadState.csvRows.join("\r\n") + "\r\n");
+        downloadState.csvRows = [];
+      }
+    }
+  }
+
+  function exportLogCsv(parts) {
+    if (!parts.length) return;
+    const blob = new Blob([
+      "timestamp_utc,dbp_c,amb_c,top_c,occupancy,sys_flags,battery_percent,batt_hours\r\n",
+      ...parts
+    ], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `denbox-logs-${new Date().toISOString().replace(/[:.]/g, "-")}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  async function startHistoryDownload(blockCount) {
+    if (!downloadState?.active) return;
+    downloadState.pending = false;
+    downloadState.total = blockCount;
+    downloadState.ordinal = 0;
+    downloadState.chunkMask = 0;
+    downloadState.blockBuffer = new Uint8Array(128);
+    downloadState.csvParts = [];
+    downloadState.csvRows = [];
+    downloadState.recordCount = 0;
+    downloadState.invalidBlocks = 0;
+
+    if (blockCount === 0) {
+      downloadState.active = false;
+      el("btnDownload").disabled = false;
+      setDownloadStatus("No stored log blocks yet.", 0, 1);
+      return;
+    }
+
+    setDownloadStatus(`Downloading block 0 of ${blockCount}...`, 0, blockCount);
+    await requestHistoryBlock(0);
+  }
+
+  async function handleHistoryNotification(event) {
+    if (!downloadState?.active || downloadState.pending) return;
+    const view = event.target.value;
+    if (view.byteLength !== 3 + HISTORY_CHUNK_BYTES) {
+      console.warn(`Unexpected history chunk size: ${view.byteLength}`);
+      return;
+    }
+
+    const ordinal = view.getUint16(0, true);
+    const chunkIndex = view.getUint8(2);
+    if (ordinal !== downloadState.ordinal || chunkIndex >= HISTORY_CHUNK_COUNT) return;
+
+    const mask = 1 << chunkIndex;
+    if ((downloadState.chunkMask & mask) === 0) {
+      for (let i = 0; i < HISTORY_CHUNK_BYTES; i++) {
+        downloadState.blockBuffer[chunkIndex * HISTORY_CHUNK_BYTES + i] =
+          view.getUint8(3 + i);
+      }
+      downloadState.chunkMask |= mask;
+    }
+    if (downloadState.chunkMask !== 0xFF) return;
+
+    try {
+      appendCsvRecords(decodeLogBlock128(downloadState.blockBuffer));
+    } catch (err) {
+      downloadState.invalidBlocks++;
+      console.warn(`Skipping invalid log block ${ordinal}: ${err.message}`);
+    }
+
+    await ctrlChar.writeValue(new Uint8Array([
+      CTRL_CMD_DWNLD_ACK,
+      ordinal & 0xFF,
+      (ordinal >> 8) & 0xFF
+    ]));
+
+    const nextOrdinal = ordinal + 1;
+    if (nextOrdinal >= downloadState.total) {
+      downloadState.active = false;
+      el("btnDownload").disabled = false;
+      if (downloadState.csvRows.length) {
+        downloadState.csvParts.push(downloadState.csvRows.join("\r\n") + "\r\n");
+        downloadState.csvRows = [];
+      }
+      const recordCount = downloadState.recordCount;
+      const invalid = downloadState.invalidBlocks;
+      setDownloadStatus(
+        `Downloaded ${downloadState.total} blocks; ${recordCount} minute records` +
+        (invalid ? `; skipped ${invalid} invalid blocks.` : "."),
+        downloadState.total,
+        downloadState.total
+      );
+      exportLogCsv(downloadState.csvParts);
+      return;
+    }
+
+    downloadState.ordinal = nextOrdinal;
+    downloadState.chunkMask = 0;
+    downloadState.blockBuffer = new Uint8Array(128);
+    setDownloadStatus(
+      `Downloading block ${nextOrdinal + 1} of ${downloadState.total}...`,
+      nextOrdinal,
+      downloadState.total
+    );
+    await requestHistoryBlock(nextOrdinal);
+  }
+
   function handleControlNotification(event) {
-    const opcode = event.target.value.getUint8(0);
+    const view = event.target.value;
+    const opcode = view.getUint8(0);
     if (opcode === CTRL_STATUS_WARN_1MIN) {
       alert("Warning: Logger BLE session will auto-disconnect in 1 minute. Click '+5 Min Session' to stay connected.");
+    } else if (opcode === CTRL_STATUS_DWNLD_COUNT && view.byteLength >= 3) {
+      startHistoryDownload(view.getUint16(1, true)).catch(err => {
+        if (downloadState) downloadState.active = false;
+        el("btnDownload").disabled = false;
+        setDownloadStatus(`Download setup failed: ${err.message}`);
+      });
+    } else if (opcode === CTRL_STATUS_DWNLD_ERROR) {
+      if (downloadState) downloadState.active = false;
+      el("btnDownload").disabled = !bleDevice?.gatt.connected;
+      const errorCode = view.byteLength > 1 ? view.getUint8(1) : 0;
+      setDownloadStatus(`Logger could not download history (error ${errorCode}).`);
     } else if (opcode === CTRL_STATUS_CMD_DONE) {
       console.log("Logger acknowledged command complete.");
     }
@@ -360,6 +614,12 @@ Aligned to version 0.2.1 of the firmware.
       dataChar = await service.getCharacteristic(DATA_UUID);
       authChar = await service.getCharacteristic(AUTH_UUID);
       ctrlChar = await service.getCharacteristic(CTRL_UUID);
+      try {
+        historyChar = await service.getCharacteristic(HISTORY_UUID);
+      } catch (historyError) {
+        historyChar = null;
+        console.warn("History download unavailable; update logger firmware.", historyError);
+      }
 
       // 1. Check if we are already auto-authenticated (Bonded Field Mode, D7 == HIGH)
       let initialVal = null;
@@ -381,6 +641,16 @@ Aligned to version 0.2.1 of the firmware.
 
       await ctrlChar.startNotifications();
       ctrlChar.addEventListener("characteristicvaluechanged", handleControlNotification);
+      if (historyChar) {
+        await historyChar.startNotifications();
+        historyChar.addEventListener("characteristicvaluechanged", event => {
+          handleHistoryNotification(event).catch(err => {
+            if (downloadState) downloadState.active = false;
+            el("btnDownload").disabled = !bleDevice?.gatt.connected;
+            setDownloadStatus(`History transfer failed: ${err.message}`);
+          });
+        });
+      }
 
       setConnectedUI(true, bleDevice.name || "Logger", authModeLabel);
       await syncTime();
@@ -398,6 +668,10 @@ Aligned to version 0.2.1 of the firmware.
   }
 
   function onDisconnected() {
+    if (downloadState?.active) {
+      downloadState.active = false;
+      setDownloadStatus("Connection lost; download stopped.");
+    }
     setConnectedUI(false);
   }
 
@@ -447,7 +721,17 @@ Aligned to version 0.2.1 of the firmware.
   });
 
   el("btnDownload").addEventListener("click", async () => {
-    await ctrlChar.writeValue(new Uint8Array([CTRL_CMD_START_DWNLD, 0x00]));
+    if (!ctrlChar || !historyChar || downloadState?.active) return;
+    downloadState = { active: true, pending: true };
+    el("btnDownload").disabled = true;
+    setDownloadStatus("Requesting stored blocks...");
+    try {
+      await ctrlChar.writeValue(new Uint8Array([CTRL_CMD_START_DWNLD, 0x00]));
+    } catch (err) {
+      downloadState = null;
+      el("btnDownload").disabled = false;
+      setDownloadStatus(`Could not start download: ${err.message}`);
+    }
   });
 
   el("btnConfig").addEventListener("click", () => el("configDialog").showModal());

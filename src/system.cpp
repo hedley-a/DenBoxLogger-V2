@@ -1,11 +1,8 @@
 // system.cpp
 
-#include <Adafruit_SPIFlash.h>
 #include <InternalFileSystem.h>
 #include <Adafruit_LittleFS.h>
 #include "config.h"
-
-static Adafruit_FlashTransport_QSPI flashTransport;
 
 constexpr uint8_t MAX_REG_SNAPSHOTS = 24;
 #ifdef DEBUG
@@ -153,11 +150,10 @@ extern "C" void GPIOTE_IRQHandler(void) {
   }
 }
 
-// Configures P1.12 DETECT signal (zero-current wake sense)
-void armZeroPowerSenseWake() {
+static void armDumpPinSense(uint32_t senseLevel) {
   pinMode(DUMP_PIN, INPUT_PULLUP);
   NRF_P1->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
-  NRF_P1->PIN_CNF[DUMP_PORT_PIN] |= (GPIO_PIN_CNF_SENSE_Low << GPIO_PIN_CNF_SENSE_Pos);
+  NRF_P1->PIN_CNF[DUMP_PORT_PIN] |= (senseLevel << GPIO_PIN_CNF_SENSE_Pos);
 
   NRF_GPIOTE->EVENTS_PORT = 0;
   NRF_GPIOTE->INTENSET = GPIOTE_INTENSET_PORT_Msk;
@@ -165,6 +161,15 @@ void armZeroPowerSenseWake() {
   NVIC_SetPriority(GPIOTE_IRQn, 6);
   NVIC_ClearPendingIRQ(GPIOTE_IRQn);
   NVIC_EnableIRQ(GPIOTE_IRQn);
+}
+
+// Configures P1.12 for zero-current wake when the magnet is applied.
+void armZeroPowerSenseWake() {
+  armDumpPinSense(GPIO_PIN_CNF_SENSE_Low);
+}
+
+static void armDumpReleaseSense() {
+  armDumpPinSense(GPIO_PIN_CNF_SENSE_High);
 }
 
 static void disarmZeroPowerSenseWake() {
@@ -182,27 +187,16 @@ void enterDumpMode(bool onBoot) {
 
   if (onBoot) loadSnapshotsFromFlash();
 
-  // NRF_UART0->ENABLE = UART_ENABLE_ENABLE_Enabled;
   Serial.begin(115200);
-
-  for (int i = 0; i < 6; i++) {
-    setLed(GREEN_LED);
-    delay(150);
-    setLed(ALL_OFF);
-    delay(150);
+  if (Serial) {
+    Serial.println(onBoot
+      ? "DEBUG MODE ACTIVE (Boot): Send 'd' anytime to print register dump."
+      : "DEBUG MODE ACTIVE (PORT SENSE Wake): Send 'd' anytime to print register dump.");
+    printDebugReadings(millis());
   }
 
-  // Wait up to 10s for USB CDC serial monitor to attach
-  uint32_t waitStart = millis();
-  while (!Serial && (millis() - waitStart < 10000)) {
-    delay(50);
-  }
-  delay(200);
-
-  Serial.println(onBoot
-    ? "DEBUG MODE ACTIVE (Boot): Send 'd' anytime to print register dump."
-    : "DEBUG MODE ACTIVE (PORT SENSE Wake): Send 'd' anytime to print register dump.");
-  printDebugReadings(millis());
+  armDumpReleaseSense();
+  if (ble.initialized) manageBleAdvertisingAndSession();
 }
 
 static void exitDumpMode() {
@@ -211,45 +205,53 @@ static void exitDumpMode() {
     Bluefruit.Advertising.stop();
   }
   Serial.end();
-  // NRF_UART0->ENABLE = 0;
   armZeroPowerSenseWake();
+  manageBleAdvertisingAndSession();
 }
 
-// 50ms tickless debounce check (5 samples x 10ms)
+// Require a continuous active-low hold before opening provisioning mode.
 bool isDebugSwitchClosed() {
-  for (int i = 0; i < 5; i++) {
+  if (digitalRead(DUMP_PIN) != LOW) return false;
+
+  uint32_t holdStartMs = millis();
+  while ((uint32_t)(millis() - holdStartMs) < DUMP_SWITCH_HOLD_MS) {
     if (digitalRead(DUMP_PIN) != LOW) return false;
-    if (i < 4) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10));
+    delay(10);
+  }
+  return digitalRead(DUMP_PIN) == LOW;
+}
+
+static bool isDumpSwitchReleased() {
+  for (uint8_t i = 0; i < 5; i++) {
+    if (digitalRead(DUMP_PIN) != HIGH) return false;
+    if (i < 4) delay(10);
   }
   return true;
 }
 
 void handleDumpPinState() {
-  bool jumperGrounded = false;
+  if (sys.dumpEnabled) {
+    if (sys.debugWoke || digitalRead(DUMP_PIN) == HIGH) {
+      if (isDumpSwitchReleased()) {
+        sys.debugWoke = false;
+        exitDumpMode();
+      } else {
+        sys.debugWoke = false;
+        armDumpReleaseSense();
+      }
+    }
+    return;
+  }
+
   if (digitalRead(DUMP_PIN) == LOW || sys.debugWoke) {
-    jumperGrounded = isDebugSwitchClosed();
+    if (isDebugSwitchClosed()) {
+      enterDumpMode(false);
+    } else {
+      // Short pulses are ignored; re-arm wake for the next deliberate hold.
+      sys.debugWoke = false;
+      armZeroPowerSenseWake();
+    }
   }
-
-  if (jumperGrounded && !sys.dumpEnabled) {
-    enterDumpMode(false);
-    nextWakeMs = millis() + LOOP_INTERVAL_MS;
-  } else if (!jumperGrounded && sys.dumpEnabled) {
-    exitDumpMode();
-  } else if (!jumperGrounded && sys.debugWoke) {
-    // False/bounce wake: re-arm SENSE interrupt
-    sys.debugWoke = false;
-    armZeroPowerSenseWake();
-  }
-}
-
-// ============================================================================
-// HARDWARE POWER OPTIMIZATION
-// ============================================================================
-// Sends 0xB9 Deep Power-Down command to onboard P25Q16H QSPI flash (~1uA standby)
-void shutdownOnboardFlash() {
-  flashTransport.begin();
-  flashTransport.runCommand(0xB9);
-  flashTransport.end();
 }
 
 void configureHardwarePins() {

@@ -5,6 +5,7 @@
 #include <bluefruit.h>
 #include <cstdint> // Ensures uint8_t is recognized
 #include "secrets.h"  // Contains BLE passcode & fleet secret key (not in GitHub)
+#include "log_format.h"
 
 
 // ============================================================================
@@ -28,12 +29,10 @@ constexpr uint8_t FW_VER_PATCH = 2;
 // 1. TIMING & PROTOCOL CONSTANTS
 // ============================================================================
 #ifdef DEBUG
-  constexpr uint32_t LOOP_INTERVAL_MS        = 10000UL;  // 10s main loop cadence (debug)
   constexpr uint32_t SLOW_SENSOR_INTERVAL_MS = 30000UL;  // 30s VBAT + TMP102 cadence (debug)
   constexpr uint32_t AUTH_TIMEOUT_MS         = 20000UL;  // 20s auth window for manual testing
 #else
-  constexpr uint32_t LOOP_INTERVAL_MS        = 60000UL;  // 60s main loop cadence (field)
-  constexpr uint32_t SLOW_SENSOR_INTERVAL_MS = 600000UL; // 10m VBAT + TMP102 cadence (field)
+  constexpr uint32_t SLOW_SENSOR_INTERVAL_MS = 240000UL; // 4m AMB reference cadence (field)
   constexpr uint32_t AUTH_TIMEOUT_MS         = 15000UL;  // 15s auth window for mobile app
 #endif
 
@@ -43,11 +42,11 @@ constexpr uint32_t LOG_TIMEOUT_MS          = 180000UL; // 180s (3m) max BLE sess
 constexpr uint8_t  BLE_COOLDOWN            = 1;        // Number of loops to skip after disconnect
 constexpr uint8_t  MAX_ALLOWED_CLIENTS     = 6;        // Max bonded phones allowed (LRU evicted)
 
-// Two-Mode Advertising Cadences
-constexpr uint16_t ADV_INT_PROVISIONING    = 160;      // 100 ms continuous when D7 == LOW (0.625ms units)
-constexpr uint32_t ADV_INT_FIELD_SLOW     = 4800UL;    // 10,000 ms slow cadence when D7 == HIGH
-constexpr uint16_t ADV_INT_FIELD_BURST     = 320;      // 200 ms interval during brief field window
-constexpr uint32_t FIELD_ADV_WINDOW_MS     = 650UL;    // ~3-4 packets per 20s window (~2-3 uA avg)
+constexpr uint32_t DUMP_SWITCH_HOLD_MS     = 1000UL;   // Require a deliberate >1s magnet hold
+constexpr uint32_t FIELD_ADV_PERIOD_MS     = 20000UL;  // Repeat short field advertising every 20s
+constexpr uint16_t ADV_INT_PROVISIONING    = 160;      // 100 ms continuous while D7 is held LOW
+constexpr uint16_t ADV_INT_FIELD_BURST     = 320;      // 200 ms interval during field burst
+constexpr uint16_t FIELD_ADV_TIMEOUT_SEC   = 1;        // Advertising stops automatically after 1s
 
 // Fleet Challenge-Response Authentication Constants (0x5679)
 constexpr uint8_t FLEET_SECRET_LEN = sizeof(FLEET_SECRET) - 1;
@@ -62,7 +61,21 @@ enum CtrlCmd : uint8_t {
   CTRL_CMD_START_DWNLD  = 0x05, // App -> Logger: Enter DWNLD (0x00=All, 0x01=Since Sync)
   CTRL_CMD_START_SETUP  = 0x06, // App -> Logger: Enter SETUP with config payload
   CTRL_STATUS_CMD_DONE  = 0x07, // Logger -> App: Acknowledge DWNLD or SETUP complete
-  CTRL_CMD_ENTER_DFU    = 0x08  // App -> Logger: Reboot into Nordic OTA DFU Bootloader
+  CTRL_CMD_ENTER_DFU    = 0x08, // App -> Logger: Reboot into Nordic OTA DFU Bootloader
+  CTRL_CMD_DWNLD_ACK    = 0x09, // App -> Logger: Acknowledge a 128-byte history block
+  CTRL_STATUS_DWNLD_COUNT = 0x0A, // Logger -> App: Opcode + uint16 block count
+  CTRL_STATUS_DWNLD_ERROR = 0x0B  // Logger -> App: Download/storage error
+};
+
+constexpr uint8_t HISTORY_CMD_READ_BLOCK = 0x01;
+constexpr uint8_t HISTORY_CHUNK_DATA_BYTES = 16;
+constexpr uint8_t HISTORY_CHUNK_COUNT =
+    LOG_BLOCK_BYTES / HISTORY_CHUNK_DATA_BYTES;
+enum HistoryError : uint8_t {
+  HISTORY_ERR_STORAGE = 1,
+  HISTORY_ERR_MODE = 2,
+  HISTORY_ERR_READ = 3,
+  HISTORY_ERR_NOTIFY = 4
 };
 
 // ============================================================================
@@ -137,6 +150,8 @@ struct SystemFlags {
   LoggerState state          = LoggerState::BOOT;
   volatile bool reqDownload  = false; // Set by CTRL_CMD_START_DWNLD
   volatile uint8_t downloadMode = 0;  // 0 = all logs, 1 = since last sync
+  volatile bool downloadStarted = false;
+  volatile bool transferFailed = false;
   volatile bool reqSetup     = false; // Set by CTRL_CMD_START_SETUP
   volatile bool transferDone = false; // Set when DWNLD or SETUP finishes
   volatile bool fault        = false; // Triggers transition to LoggerState::ERROR
@@ -153,6 +168,7 @@ struct BleSession {
   //volatile uint32_t timeoutMs  = 30000UL;
   volatile uint32_t timeoutMs = LOG_TIMEOUT_MS;
   volatile bool oneMinWarnSent = false; // True after CTRL_STATUS_WARN_1MIN is sent
+  bool bondTouched             = false; // This connection has updated the persistent LRU order
   uint8_t skipCycles           = 0;     // Cooldown counter to suppress beacon after disconnect
   bool initialized             = false;
   bool lastAdvOk               = false;
@@ -210,6 +226,9 @@ void setupBLE();
 void updateBlePayloadAndNotify(SensorPayload &p);
 void manageBleAdvertisingAndSession();
 void notifyBleCommandDone();
+void beginBleLogDownload();
+void processBleLogDownload();
+void cancelBleLogDownload();
 
 // system.cpp: Pin setup, QSPI sleep, PORT SENSE wake, & debug telemetry
 void configureHardwarePins();
@@ -225,4 +244,17 @@ void registerSnapshot(int snapshotId, uint32_t timestamp);
 void saveSnapshotsToFlash();
 void printDebugReadings(uint32_t timestamp);
 void printDumpReadings(const SensorPayload &p, uint32_t sampleTimestampMs, bool didSlowSample);
+
+// log_storage.cpp: 128-byte hourly QSPI ring buffer
+bool logStorageInit();
+bool logStorageAppend(const SensorPayload &sample, uint32_t sampleMs);
+void logStorageOnTimeSync(uint32_t epochSec, uint32_t syncMs);
+bool logStorageFlushPartial();
+uint16_t logStorageBlockCount();
+bool logStorageBeginRead();
+bool logStorageReadBlock(uint16_t ordinal, LogBlock1Hr &block);
+void logStorageEndRead();
+bool logStorageIsHealthy();
+
+uint32_t getCurrentEpochSec();
 
