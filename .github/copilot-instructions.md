@@ -125,19 +125,90 @@ Two 128-byte blocks pack cleanly into each 256-byte QSPI flash page (`32` blocks
 	• When a phone/gateway connects at true time $T_{\text{sync}}$ and reads device uptime $U_{\text{mins}}$, any unanchored session (sync_epoch == 0xFFFFFFFF) is resolved backward: $\text{Session_Epoch} = T_{\text{sync}} - (U_{\text{mins}} \times 60)$.
 	• Between two consecutive sync anchors $(R_1, T_1)$ and $(R_2, T_2)$, the host applies linear crystal drift correction (and optional thermal curve compensation using logged AMB temperature) to align records onto exact :00 UTC minute marks.
 
+### 4.4 Persisting batt_hours Across Battery Swaps & Reboots
+
+• `batt_hours` is the cumulative runtime-hours odometer for the current battery.
+  1. Increment and persist the odometer using the two-copy LittleFS metadata journal, not by rewriting the hourly QSPI ring.
+  2. On startup, recover `batt_hours` from validated LittleFS metadata and complete or roll back interrupted metadata operations before normal logging resumes.
+  3. A battery replacement must be an explicit authenticated action (BLE, button hold, or USB-only service command). It zeroes `batt_hours` and starts a new battery/service epoch; never infer a battery change from voltage alone.
+  4. Soft, watchdog, and brownout resets keep the same-battery odometer. Only a confirmed battery-change/service operation resets it.
+
+### 4.5 Catching Brown-Outs vs. Hard Resets Automatically
+
+On startup, read and clear `NRF_POWER->RESETREAS` through the appropriate SoftDevice API. An investigation log must distinguish reset conditions without assuming that `RESETREAS == 0` means one specific event:
+
+| Reset condition | nRF52840 indication | Required handling |
+| :--- | :--- | :--- |
+| Hard reset / RESETPIN / OFF | `RESETPIN`, `OFF`, or `DIF`, or no valid retained state | Start a new session, set `sync_epoch = 0xFFFFFFFF`, and mark its records as unanchored. |
+| Brownout / low-voltage POR | Power reset plus invalid retained `.noinit` state or POFCON event | Set `ERR_BROWNOUT`; preserve any recoverable complete block and backfill missed records only when continuity cannot be proven. |
+| Watchdog / soft reset | `DOG` or `SREQ` | Set `ERR_WATCHDOG`; retain RTC/uptime and `.noinit` active-hour state while retained RAM remains valid. |
+| Clock unavailable | No valid BLE/NTP/sync anchor | Set `ERR_CLOCK_BLE` and leave block timestamps unanchored until the host provides an anchor. |
+
+When supplied by the actual platform and voltage rail, configure POFCON below a measured safe QSPI-write threshold, with margin. POFCON may flush a complete staging block, but must not claim zero loss unless metadata and flash validation confirm the write.
+
+Two-point host drift calibration should store monotonic device uptime/sample counts and true phone/gateway epoch at sync anchors. The MCU must not change or jump its RTC at a BLE sync. For anchors \(A=(R_A,T_A)\) and \(B=(R_B,T_B)\), estimate the interval for \(N\) samples from \((T_B-T_A)/(R_B-R_A)\) and align/export timestamps on the PWA or server. Apply reset-aware segment breaks rather than extrapolating across a hard reset or brownout boundary.
+
+### 4.6 Temperature and Time Compensation
+
+• The nRF52840 32.768 kHz clock is expected to drift with temperature; TMP102 is available as an additional temperature reference when its location and timing permit valid compensation.
+• Prefer host-side drift reconstruction between BLE/NTP sync anchors: keep one-minute sampling monotonic on the MCU and apply drift correction only when exporting.
+• Real-time compensation is optional and requires a calibrated, device-specific look-up or curve. Do not add it without validation against an external reference.
+• A sync-anchor record may be appended to LittleFS metadata/logging storage for later analysis. It should contain monotonic uptime/sample count plus true epoch, using fixed-width little-endian fields and integrity protection. It must not rewrite or invalidate the hourly 128-byte ring layout.
+• A sync event sets the live snapshot/status clock-sync state and may set `ERR_CLOCK_BLE` or a separate sync marker only in a format already defined by the packed record specification.
+• Exported CSV/Grafana timestamps remain clearly marked `unanchored` until at least one valid phone/gateway epoch anchor exists.
+
+Readout timestamp correction and minute resampling:
+1. For two consecutive sync anchors \((R_1,T_1)\) and \((R_2,T_2)\), map a sample's monotonic device time \(r\) to true time with \(T(r)=T_1+(r-R_1)\times (T_2-T_1)/(R_2-R_1)\). The device-time values and anchors must use the same units and uninterrupted reset/session segment.
+2. With only one anchor, apply its time offset and nominal clock rate; do not claim drift correction without a second anchor.
+3. For a target exact UTC minute between adjacent samples \(A\) and \(B\), calculate \(\alpha=(t_{\text{target}}-t_A)/(t_B-t_A)\), then interpolate continuous values as \(V=V_A+\alpha(V_B-V_A)\). For example, samples at 23:59:50 and 00:00:50 give \(\alpha=10/60=1/6\) at 00:00:00; for a 50-second span, the same 10-second offset gives \(1/5\).
+4. Do not interpolate discrete values such as occupancy or system flags; use the previous sample's value (or an explicitly selected nearest-neighbor policy).
+5. Do not interpolate across reset/session boundaries, missing intervals, or invalid/fault sensor values. Preserve original decoded records; resampling is a host/export view and must not rewrite flash data.
+
+
+
+### 4.7 Field Workflow (Delta Syncing Only New Logs)
+Delta syncing is a field-transfer optimization, not a substitute for ring-buffer integrity:
+1. On an encrypted connection, read logger status and transfer position only after the PWA has obtained a valid sync anchor.
+2. Request only blocks newer than the confirmed download boundary. A block advances the download position only after every chunk is received, per-block ACK succeeds, and the PWA verifies the complete batch.
+3. Keep `T2` (lastDownloadedWatermark) separate from `T1` (serverConfirmedWatermark). Update `T2` locally and persist it on the logger only after IndexedDB or an explicit JSON/CSV backup confirms the download.
+4. If `T1 < T2`, warn about an unconfirmed upload and may restart from `T1` to recover server-missing overlap. Never discard records merely because another operator previously downloaded them.
+5. Use block indices and ring/session boundaries for transfer progress, not wall-clock timestamps alone.
+
+Essential browser safeguards:
+• Call `navigator.storage.persist()` during PWA initialization and provide a Home Screen/add-to-Homescreen path where supported.
+• Persist downloaded/pending records in IndexedDB and provide explicit JSON/CSV export through the browser Share/Save sheet.
+• Do not assume persistent-storage or cache-eviction protection where the browser does not support it.
+
+Server migration:
+• Replace static site metadata reads with authenticated `/api/sites` only in the future server phase.
+• Queue immutable log batches in IndexedDB and upload through `/api/upload` while online.
+• Use Cloudflare Tunnel or an equivalent private origin only as an implementation option; do not expose the origin server directly.
+• Verify the Cloudflare Access assertion and operator identity server-side. Do not trust an email or JWT claim without signature verification.
+• Assign a UUID idempotency key to each batch and include `X-Payload-Hash: SHA-256` for integrity verification.
+• Use idempotent database inserts keyed by device, session, block index, and timestamp as appropriate.
+• On successful commit, the server returns a signed receipt. The PWA then stores the receipt and advances `T1` only after the logger accepts/verifies it.
+• If Cloudflare authentication expires while offline, the PWA must surface re-authentication and resume only after the operator confirms upload.
+
+
 ## 5. BLE Multi-Central GATT & Security Architecture
 
 
 ### 5.1 Connection & Advertising State Machine
 
 • Multi-Central Support: Initialize Bluefruit.begin(3, 0) to allow up to 3 simultaneous connections (e.g., ESP32 Gateway + Lead Technician phone + Assistant phone) and store up to 6 BLE bonds with least-recently-used eviction (SECMODE_ENC_WITH_MITM, LE Secure Connections, 6-digit static passkey).
-• Three Operational Modes:
+• Advertising and pairing modes:
 	1. Normal Field Mode (D7 == HIGH, Bonded): Advertise for 1 second at 200 ms intervals every 20 seconds. Pre-bonded devices auto-connect and encrypt via AES-CCM.
-	2. App-Driven Provisioning Mode: An already-bonded operator writes 0x01 to the Provisioning Control characteristic to open a 5-minute fast-advertising window (100 ms). Inside connect_callback(), if active and connected() < 3, immediately restart advertising so additional field devices can pair concurrently.
-	3. Magnetic Switch Fallback (D7 / P1.12 active-low):
-		• Hold LOW continuously for more than 1 second to start continuous 100 ms pairing advertising.
-		• When the magnet is removed, stop provisioning advertising promptly and return to the 1-second field bursts every 20 seconds.
-		• Magnet holds never clear bonds. Keep six bonds and evict the least-recently-used entry when full.
+	2. Magnet Provisioning Mode (D7 / P1.12 active-low): Hold LOW continuously for more than 1 second to start continuous 100 ms pairing advertising. When the magnet is removed, stop provisioning advertising promptly and return to normal field bursts. Magnet holds never clear bonds.
+	3. Optional Slow Onboarding Mode: A longer advertising window about every two minutes may be offered to allow a patient operator to pair a new device without holding the magnet. Keep this disabled unless deliberately implemented and measure its power cost.
+	• App-driven provisioning, if implemented, must use a distinct authenticated control opcode; do not repurpose `0x01`, which is the existing +5-minute session command.
+	• Allow the Bluetooth OS pairing/passkey flow to complete explicitly; never attempt to pair or trust a new device silently. Keep up to six bonds and evict the least-recently-used bond only when provisioning a new device at capacity.
+• Operator workflow and compatibility:
+	• Use the DBL Web App in Chrome on Android; iOS readout requires the Bluefy browser. BLE connection and local download do not require mobile-data service. The PWA must already be loaded/cached if it is to be used offline.
+	• On first pairing, the operator completes the system Bluetooth passkey prompt using the fleet's configured shared six-digit passkey. Keep the actual passkey out of tracked source files and load it from local secrets/configuration; do not log or expose it in the web app.
+	• A logger can retain up to six bonded devices; this bond count is separate from the number of simultaneous BLE connections supported by the firmware. Bonded devices should reconnect without re-entering the passkey.
+	• Normal field mode uses brief advertising bursts to conserve battery; expect a bonded device to connect within roughly 15–30 seconds under typical conditions. New-device pairing requires explicit operator action and provisioning mode, normally by holding the magnet.
+	• After connection, the app displays current DBP/TOP/AMB temperatures, battery voltage, and BLE signal quality (RSSI). Show the occupancy summary when the required samples are available. Treat 30–40 m as a field range target to validate, not a guaranteed range.
+	• The Download action saves the logger's records locally on the phone for offline use. Persist data in IndexedDB and provide an explicit export/backup; only advance a download position after the complete transfer is verified and saved.
 
 ### 5.2 GATT Service & Characteristic Map
 
@@ -147,15 +218,14 @@ Characteristic	Size	Properties & Security	Consumer	Behavior & Packet Framing
 2. Gateway ACK	1 B	Write (ENC_WITH_MITM)	ESP32 Gateway	Gateway writes 0x01 only after CRC16 passes and MQTT publish succeeds, advancing the gateway read pointer. (PWA never writes here).
 3. Live Snapshot (0x5678)	36 B	Read + Notify (ENC_WITH_MITM)	Web Bluetooth PWA	Real-time TOP, DBP, derivative, VBAT, TMP102, uptime, RSSI, flags, sequence, and firmware version.
 4. Control (0x567A)	64 B max	Write + Notify (ENC_WITH_MITM)	Web Bluetooth PWA	Time sync, +5-minute session, download start, per-block ACK, status/count, and completion opcodes.
-5. History Transfer (0x567B)	19 B notify / 3 B request	Write + Notify (ENC_WITH_MITM)	Web Bluetooth PWA	Request `[0x01, block_index_u16_le]`; receive each 128-byte block as eight 19-byte notifications `[block_index_u16_le, chunk_index, 16 data bytes]`; ACK each complete block with control opcode `0x09`. Control status `0x0A` carries the block count; `0x0B` reports an error. Current PWA downloads all blocks and exports CSV.
+5. History Transfer (0x567B)	19 B notify / 3 B request	Write + Notify (ENC_WITH_MITM)	Web Bluetooth PWA	Request `[0x01, block_index_u16_le]`; receive each 128-byte block as eight 19-byte notifications `[block_index_u16_le, chunk_index, 16 data bytes]`; ACK each complete block with control opcode `0x09`. Control status `0x0A` carries the block count; `0x0B` reports an error. Verify whether the current PWA is using full-history or confirmed delta download before describing its behavior.
 
 The hourly QSPI ring uses 16,384 128-byte slots. The active RAM block is committed when full or when a download starts; erased-sector rotation and a two-copy LittleFS metadata journal protect slot allocation. The shared Browser automation context does not expose `navigator.bluetooth`; diagnose browser BLE on the operator's supported Chrome/Bluefy installation instead.
-
-5.2 GATT Service & Characteristic MapExport to Sheets
 
 ### 5.3 End-to-End Security & Cloud Sync Pipeline
 
 • Firmware & Bootloader Hardening: Enable APPROTECT on the nRF52840. Build the custom Adafruit bootloader with SIGNED_FW=1 (ECDSA-P256) and gate the Nordic DFU service (0xFE59) behind an authenticated command (NRF_POWER->GPREGRET = 0xB1; NVIC_SystemReset();). Keep the OTA updater as a separate PWA from the field data app.
+• GATT Schema Updates: Add Nordic/Bluefruit Service Changed support and verify that changed characteristic discovery is reliable after firmware upgrades. The application must not diagnose missing characteristics until the client has refreshed/reconnected and Rediscovered the GATT database.
 • Zero-Trust Offline PWA (Cloudflare Access + IndexedDB):
 	• Host the single-file PWA (/docs/index.html) behind Cloudflare Access (email OTP / SSO) so unauthorized users cannot load the app or retrieve device secrets.
 	• Cache assets via a Service Worker and call navigator.storage.persist() so field operators can connect to loggers, unpack binary pages, view uPlot charts, and export CSVs (split at 1,000,000 rows for Excel compatibility) completely offline.
@@ -187,7 +257,7 @@ The hourly QSPI ring uses 16,384 128-byte slots. The active RAM block is committ
 ### Phase 4: BLE Multi-Central Security & Gateway Sync
 
 • 4.1 Static Passkey & Multi-Bonding: Verify SECMODE_ENC_WITH_MITM blocks unauthenticated clients, stores up to 6 bonds across deep sleep with LRU eviction, and handles iOS/Android RPA MAC randomization via IRK.
-• 4.2 App-Driven Provisioning & D7 Fallback: Test writing 0x01 to Provisioning Control to pair a second/third device concurrently; verify D7 LOW must be held for >1 second for continuous pairing advertising, removal restores field bursts, and the least-recently-used bond is evicted when all six slots are full.
+• 4.2 Provisioning & D7 Pairing: Verify D7 LOW must be held for >1 second for continuous pairing advertising, removal restores field bursts, and the least-recently-used bond is evicted when all six slots are full. If app-driven provisioning is added, use a distinct authenticated opcode and verify it does not conflict with the +5-minute session command (`0x01`).
 • 4.3 ESP32-S3 Gateway Integration: Verify hourly wake-up sync, CRC16 validation, MQTT JSON publish (denbox/page), SNTP time-sync write-back, and 0x01 Gateway ACK pointer advance.
 
 ### Phase 5: Offline Web Bluetooth PWA (/docs/index.html)
@@ -197,12 +267,20 @@ The hourly QSPI ring uses 16,384 128-byte slots. The active RAM block is committ
 
 ---
 
-## 6. Code Generation Rules for Copilot
+## 7. Code Generation Rules for Copilot
 1. **No Dynamic Heap Allocation in Loop:** Avoid `String` concatenation or `new`/`malloc` inside the 1-minute logging loop; use fixed-size structs and `snprintf`.
 2. **Header Hygiene:** Never include `secrets.h` in commits; reference `secrets.h.example` for dummy BLE passkeys or Wi-Fi/MQTT placeholders.
-3. **Cross-Platform Decoder Parity: Whenever modifying LogRecord_t or FlashPage_t in C++, update the corresponding DataView bit-unpacking offsets in /docs/index.html in the same chang
+3. **Cross-Platform Decoder Parity: Whenever modifying LogRecord_t or FlashPage_t in C++, update the corresponding DataView bit-unpacking offsets in /docs/index.html in the same change
 
-## 7. Corrected Reference Decoder Parity (`JavaScript`)
+## 8. Data Transfer and Decode
+
+• Operator PWA devices or a future NB-IoT/ESP32 gateway may download records from the logger.
+• Gateways retain device identity, sync status, and transfer/ACK state so delta and overlap recovery remain possible.
+• Mobile PWAs may synchronize an offline site/logger table from the central server, designed to scale to roughly 200 logger records.
+• The server/PWA decodes binary blocks into human-readable CSV/Grafana records and calculates Joyce derivatives from the reconstructed 1-minute DBP series.
+• Do not upload redundant derivatives or reconstructible timestamps unless a signed audit record explicitly requires them.
+
+## 9. Corrected Reference Decoder Parity (`JavaScript`)
 
 ```javascript
 function decodeLogBlock128(buffer, phoneSyncEpoch, deviceUptimeMins) {
