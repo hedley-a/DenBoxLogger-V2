@@ -157,6 +157,7 @@ struct SystemFlags {
   volatile bool fault        = false; // Triggers transition to LoggerState::ERROR
   volatile bool debugWoke    = false; // Set by GPIOTE_IRQHandler when D7 goes LOW
   bool dumpEnabled           = false; // True while D7 switch is debounced LOW
+  volatile bool serialDebugEnabled = false; // USB was connected during a debug boot
 };
 
 // BLE connection & session watchdog state
@@ -229,10 +230,10 @@ void notifyBleCommandDone();
 void beginBleLogDownload();
 void processBleLogDownload();
 void cancelBleLogDownload();
+void printPendingBleDebugLog();
 
 // system.cpp: Pin setup, QSPI sleep, PORT SENSE wake, & debug telemetry
 void configureHardwarePins();
-void shutdownOnboardFlash();
 void clearFpuAndPowerDomains();
 void armZeroPowerSenseWake();
 bool isDebugSwitchClosed();
@@ -255,6 +256,7 @@ bool logStorageBeginRead();
 bool logStorageReadBlock(uint16_t ordinal, LogBlock1Hr &block);
 void logStorageEndRead();
 bool logStorageIsHealthy();
+void shutdownOnboardFlash();
 
 uint32_t getCurrentEpochSec();
 

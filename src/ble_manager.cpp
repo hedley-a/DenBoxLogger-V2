@@ -30,6 +30,23 @@ static uint8_t historyChunkIndex = 0;
 static uint8_t historyNotifyRetries = 0;
 static uint32_t historyLastActionMs = 0;
 static LogBlock1Hr historyBlock;
+static volatile bool downloadRequestLogPending = false;
+static volatile uint8_t downloadRequestState = 0;
+static volatile uint8_t downloadRequestMode = 0;
+static volatile uint8_t downloadRequestLength = 0;
+
+static const char *loggerStateName(LoggerState state) {
+  switch (state) {
+  case LoggerState::BOOT: return "BOOT";
+  case LoggerState::LOG: return "LOG";
+  case LoggerState::DUMP: return "DUMP";
+  case LoggerState::READ: return "READ";
+  case LoggerState::DWNLD: return "DWNLD";
+  case LoggerState::SETUP: return "SETUP";
+  case LoggerState::ERROR: return "ERROR";
+  default: return "UNKNOWN";
+  }
+}
 
 // ============================================================================
 // LRU BOND TRACKER (6-SLOT IRK/BOND EVICTION MANAGER)
@@ -454,6 +471,29 @@ static void history_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
   historyLastActionMs = millis();
 }
 
+void printPendingBleDebugLog() {
+  if ((!sys.dumpEnabled && !sys.serialDebugEnabled) || !Serial ||
+      !downloadRequestLogPending) {
+    return;
+  }
+
+  const LoggerState requestState =
+      static_cast<LoggerState>(downloadRequestState);
+  const uint8_t requestMode = downloadRequestMode;
+  const uint8_t requestLength = downloadRequestLength;
+  downloadRequestLogPending = false;
+
+  Serial.printf("BLE download request received: state=%s, mode=%u, len=%u\n",
+                loggerStateName(requestState),
+                static_cast<unsigned>(requestMode),
+                static_cast<unsigned>(requestLength));
+  if (requestState != LoggerState::READ) {
+    Serial.println("BLE download request ignored: logger must be in READ state.");
+  } else {
+    Serial.println("BLE download request accepted; waiting for READ loop.");
+  }
+}
+
 // Handles authenticated control commands from the mobile app
 static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
                              uint8_t *data, uint16_t len) {
@@ -497,6 +537,12 @@ static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
     }
     break;
   case CTRL_CMD_START_DWNLD:
+    if (sys.dumpEnabled || sys.serialDebugEnabled) {
+      downloadRequestState = static_cast<uint8_t>(sys.state);
+      downloadRequestMode = (len >= 2) ? data[1] : 0xFF;
+      downloadRequestLength = static_cast<uint8_t>(len);
+      downloadRequestLogPending = true;
+    }
     if (sys.state == LoggerState::READ) {
       sys.downloadMode = (len >= 2) ? data[1] : 0;
       sys.reqDownload = true;
@@ -712,11 +758,17 @@ static void finishHistoryTransfer(bool failed, uint8_t errorCode = 0) {
   ble.connectMs = millis();
   ble.oneMinWarnSent = false;
   if (failed) {
+    if (sys.dumpEnabled || sys.serialDebugEnabled) {
+      Serial.printf("BLE history transfer failed: error=%u\n",
+                    static_cast<unsigned>(errorCode));
+    }
     const uint8_t status[2] = {CTRL_STATUS_DWNLD_ERROR, errorCode};
     if (ble.connected && controlChar.notifyEnabled(ble.connHandle)) {
       controlChar.notify(status, sizeof(status));
     }
     sys.transferFailed = true;
+  } else if (sys.dumpEnabled || sys.serialDebugEnabled) {
+    Serial.println("BLE history transfer completed.");
   }
   sys.transferDone = true;
 }
@@ -730,19 +782,45 @@ void beginBleLogDownload() {
   historyAwaitingAck = false;
   historyAckPending = false;
 
+  if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+    Serial.printf("BLE download preparing: connected=%u authenticated=%u mode=%u\n",
+                  static_cast<unsigned>(ble.connected),
+                  static_cast<unsigned>(ble.authenticated),
+                  static_cast<unsigned>(sys.downloadMode));
+  }
   if (!ble.connected || !ble.authenticated || sys.downloadMode != 0) {
+    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+      Serial.printf("BLE download rejected: connected=%u authenticated=%u mode=%u\n",
+                    static_cast<unsigned>(ble.connected),
+                    static_cast<unsigned>(ble.authenticated),
+                    static_cast<unsigned>(sys.downloadMode));
+    }
     finishHistoryTransfer(true, sys.downloadMode == 0
                                    ? HISTORY_ERR_STORAGE
                                    : HISTORY_ERR_MODE);
     return;
   }
-  if (!logStorageFlushPartial() || !logStorageIsHealthy()) {
+  const bool flushOk = logStorageFlushPartial();
+  const bool storageHealthy = logStorageIsHealthy();
+  if (!flushOk || !storageHealthy) {
+    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+      Serial.printf("BLE download failed: flush=%u storageHealthy=%u\n",
+                    static_cast<unsigned>(flushOk),
+                    static_cast<unsigned>(storageHealthy));
+    }
     finishHistoryTransfer(true, HISTORY_ERR_STORAGE);
     return;
   }
 
   historyBlockCount = logStorageBlockCount();
+  if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+    Serial.printf("BLE download: %u stored blocks; opening storage read.\n",
+                  static_cast<unsigned>(historyBlockCount));
+  }
   if (!logStorageBeginRead()) {
+    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+      Serial.println("BLE download failed: could not open storage read.");
+    }
     finishHistoryTransfer(true, HISTORY_ERR_STORAGE);
     return;
   }
@@ -751,8 +829,15 @@ void beginBleLogDownload() {
       CTRL_STATUS_DWNLD_COUNT,
       static_cast<uint8_t>(historyBlockCount),
       static_cast<uint8_t>(historyBlockCount >> 8)};
-  if (!controlChar.notifyEnabled(ble.connHandle) ||
-      !controlChar.notify(status, sizeof(status))) {
+  const bool controlNotifyEnabled = controlChar.notifyEnabled(ble.connHandle);
+  const bool blockCountSent =
+      controlNotifyEnabled && controlChar.notify(status, sizeof(status));
+  if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+    Serial.printf("BLE download: block-count notification enabled=%u sent=%u\n",
+                  static_cast<unsigned>(controlNotifyEnabled),
+                  static_cast<unsigned>(blockCountSent));
+  }
+  if (!blockCountSent) {
     finishHistoryTransfer(true, HISTORY_ERR_NOTIFY);
     return;
   }

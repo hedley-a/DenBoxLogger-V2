@@ -188,6 +188,11 @@ void enterDumpMode(bool onBoot) {
   if (onBoot) loadSnapshotsFromFlash();
 
   Serial.begin(115200);
+  const uint32_t serialStartMs = millis();
+  while (!Serial && (uint32_t)(millis() - serialStartMs) < 3000UL) {
+    delay(10);
+  }
+  sys.serialDebugEnabled = onBoot && static_cast<bool>(Serial);
   if (Serial) {
     Serial.println(onBoot
       ? "DEBUG MODE ACTIVE (Boot): Send 'd' anytime to print register dump."
@@ -204,7 +209,7 @@ static void exitDumpMode() {
   if (ble.initialized && Bluefruit.Advertising.isRunning()) {
     Bluefruit.Advertising.stop();
   }
-  Serial.end();
+  if (!sys.serialDebugEnabled) Serial.end();
   armZeroPowerSenseWake();
   manageBleAdvertisingAndSession();
 }

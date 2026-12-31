@@ -60,7 +60,7 @@ Always reference Seeed silkscreen pin names (`D0`–`D10`, `A0`–`A5`):
 
 ### 2.4 Power & Low-Current Hygiene Rules
 1. **Ratiometric ADC Measurement:** Calculate thermistor resistance relative to `A2` (`V_ref = 2 * ADC_A2`) so `D9` GPIO droop and battery voltage sag cancel out.
-2. **QSPI Deep Power-Down (`0xB9`):** Keep the onboard `P25Q16H` flash in Deep Power-Down (`0xB9`) 99.9% of the time. Wake via `0xAB` (or `flashTransport.begin()`) only during the hourly 256-byte page commit, then immediately return to `0xB9` / `flashTransport.end()` with `PIN_QSPI_CS` parked `HIGH` to prevent $\sim 880\,\mu\text{A}$ parasitic draw.
+2. **QSPI Deep Power-Down (`0xB9`):** Keep the onboard `P25Q16H` flash in Deep Power-Down 99.9% of the time. Configure the nRF QSPI peripheral for DPM (`DPMENABLE`, `DPMDUR`) so activation can wake a flash left asleep; issue the 5-byte `0xAB` release command before probing/using it. After each storage operation, send `0xB9`, allow the entry time, deactivate QSPI, and park `PIN_QSPI_CS` `HIGH`. Do not send `0xB9` before storage initialization unless the transport is configured to wake from DPM; the stock Adafruit transport disables DPM handling and may then time out.
 3. **USB Serial Security & Power Gate:** Keep USB CDC Serial disabled on normal battery boots (`D7 == HIGH`). Only call `Serial.begin(115200)` (with a bounded `3000 ms` `while (!Serial)` timeout) when `D7 == LOW` at boot.
 4. **I2C Pull-Up Hygiene:** Ensure internal GPIO pulldowns are never enabled on `D4`/`D5` against the external `5.1k` pull-ups.
 5. **Magnetic Switch (`D7`):** Configure `NRF_GPIO_PIN_SENSE_LOW` for wake-on-magnet. Never leave a magnet parked over a reed switch during sleep ($\sim 250\,\mu\text{A}$ pull-up drain).

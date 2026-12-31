@@ -1,7 +1,9 @@
 #include <Adafruit_SPIFlash.h>
+#include <flash_devices.h>
 #include <Adafruit_LittleFS.h>
 #include <InternalFileSystem.h>
 #include <math.h>
+#include <nrfx_qspi.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -11,11 +13,13 @@
 static constexpr uint32_t LOG_META_MAGIC = 0x324C4244UL;
 static constexpr uint16_t LOG_META_VERSION = 1;
 static constexpr uint32_t LOG_SECTOR_BYTES = 4096;
+static constexpr uint32_t LOG_QSPI_DPM_DURATION = 3UL;
 static constexpr uint8_t LOG_META_ERASE_PENDING = 0x01;
 static constexpr uint8_t LOG_META_WRITE_PENDING = 0x02;
 static constexpr uint8_t LOG_BATTERY_INDEX[7] = {7, 6, 3, 2, 1, 0, 0};
 static constexpr const char *LOG_META_PATHS[] = {
     "/log_state_a.bin", "/log_state_b.bin"};
+static const SPIFlash_Device_t logFlashDevice = P25Q16H;
 
 struct __attribute__((packed)) LogStoreMetadata {
   uint32_t magic;
@@ -35,7 +39,96 @@ struct __attribute__((packed)) LogStoreMetadata {
   uint32_t crc;
 };
 
-static Adafruit_FlashTransport_QSPI logTransport;
+static bool storageDebugSerial();
+
+class LogPowerDownQspiTransport final : public Adafruit_FlashTransport_QSPI {
+public:
+  void begin() override {
+    qspiActive = false;
+    flashReady = false;
+
+    const nrfx_qspi_config_t config = {
+        .xip_offset = 0,
+        .pins =
+            {
+                .sck_pin = static_cast<uint8_t>(g_ADigitalPinMap[PIN_QSPI_SCK]),
+                .csn_pin = static_cast<uint8_t>(g_ADigitalPinMap[PIN_QSPI_CS]),
+                .io0_pin = static_cast<uint8_t>(g_ADigitalPinMap[PIN_QSPI_IO0]),
+                .io1_pin = static_cast<uint8_t>(g_ADigitalPinMap[PIN_QSPI_IO1]),
+                .io2_pin = static_cast<uint8_t>(g_ADigitalPinMap[PIN_QSPI_IO2]),
+                .io3_pin = static_cast<uint8_t>(g_ADigitalPinMap[PIN_QSPI_IO3]),
+            },
+        .prot_if =
+            {
+                .readoc = NRF_QSPI_READOC_READ4O,
+                .writeoc = NRF_QSPI_WRITEOC_PP4O,
+                .addrmode = NRF_QSPI_ADDRMODE_24BIT,
+                .dpmconfig = true,
+            },
+        .phy_if =
+            {
+                .sck_delay = 10,
+                .dpmen = false,
+                .spi_mode = NRF_QSPI_MODE_0,
+                .sck_freq = NRF_QSPI_FREQ_32MDIV16,
+            },
+        .irq_priority = 7,
+    };
+    // The stock Adafruit transport disables DPM handling during activation.
+    NRF_QSPI->DPMDUR =
+        (LOG_QSPI_DPM_DURATION << QSPI_DPMDUR_ENTER_Pos) |
+        (LOG_QSPI_DPM_DURATION << QSPI_DPMDUR_EXIT_Pos);
+
+    const nrfx_err_t initResult = nrfx_qspi_init(&config, nullptr, nullptr);
+    qspiActive =
+        initResult == NRFX_SUCCESS || initResult == NRFX_ERROR_TIMEOUT;
+    if (initResult != NRFX_SUCCESS) {
+      if (storageDebugSerial()) {
+        Serial.printf("Log storage: QSPI init failed (%lu).\n",
+                      static_cast<unsigned long>(initResult));
+      }
+      return;
+    }
+
+    nrf_qspi_cinstr_conf_t wakeConfig = {
+        .opcode = 0xAB,
+        .length = NRF_QSPI_CINSTR_LEN_5B,
+        .io2_level = true,
+        .io3_level = true,
+        .wipwait = false,
+        .wren = false,
+    };
+    NRF_QSPI->CINSTRDAT0 = 0;
+    const nrfx_err_t wakeResult =
+        nrfx_qspi_cinstr_xfer(&wakeConfig, nullptr, nullptr);
+    flashReady = wakeResult == NRFX_SUCCESS;
+    if (storageDebugSerial() && !flashReady) {
+      Serial.printf("Log storage: QSPI wake failed (%lu).\n",
+                    static_cast<unsigned long>(wakeResult));
+    }
+    if (flashReady) delayMicroseconds(logFlashDevice.start_up_time_us);
+  }
+
+  void end() override {
+    if (!qspiActive) return;
+    if (flashReady) {
+      const bool sleepSent = Adafruit_FlashTransport_QSPI::runCommand(0xB9);
+      if (storageDebugSerial() && !sleepSent) {
+        Serial.println("Log storage: QSPI deep-power-down command failed.");
+      }
+      if (sleepSent) delayMicroseconds(50);
+    }
+    Adafruit_FlashTransport_QSPI::end();
+    qspiActive = false;
+    flashReady = false;
+  }
+
+private:
+  bool qspiActive = false;
+  bool flashReady = false;
+};
+
+static LogPowerDownQspiTransport logTransport;
 static Adafruit_SPIFlash logFlash(&logTransport, false);
 static LogStoreMetadata metadata = {};
 static LogBlock1Hr activeBlock;
@@ -52,6 +145,10 @@ static uint8_t bootErrorFlags = 0;
 static bool metadataReady = false;
 static bool storageHealthy = false;
 static bool flashReading = false;
+
+static bool storageDebugSerial() {
+  return (sys.dumpEnabled || sys.serialDebugEnabled) && Serial;
+}
 
 static uint32_t crc32(const uint8_t *data, size_t length) {
   uint32_t crc = 0xFFFFFFFFUL;
@@ -99,24 +196,42 @@ static bool writeMetadata(LogStoreMetadata candidate) {
   InternalFS.remove(path);
   Adafruit_LittleFS_Namespace::File file =
       InternalFS.open(path, Adafruit_LittleFS_Namespace::FILE_O_WRITE);
-  if (!file) return false;
+  if (!file) {
+    if (storageDebugSerial()) {
+      Serial.printf("Log storage: metadata open failed (%s).\n", path);
+    }
+    return false;
+  }
 
   const size_t written =
       file.write(reinterpret_cast<const uint8_t *>(&candidate),
                  sizeof(candidate));
   file.close();
-  if (written != sizeof(candidate)) return false;
+  if (written != sizeof(candidate)) {
+    if (storageDebugSerial()) {
+      Serial.printf("Log storage: metadata short write (%s, %u/%u bytes).\n",
+                    path, static_cast<unsigned>(written),
+                    static_cast<unsigned>(sizeof(candidate)));
+    }
+    return false;
+  }
 
   metadata = candidate;
   return true;
 }
 
 static bool openFlash() {
-  if (logFlash.begin() && logFlash.size() >= LOG_FLASH_BYTES) return true;
+  const bool beginOk = logFlash.begin(&logFlashDevice, 1);
+  const uint32_t flashSize = beginOk ? logFlash.size() : 0;
+  if (beginOk && flashSize >= LOG_FLASH_BYTES) return true;
+  if (storageDebugSerial()) {
+    Serial.printf(
+        "Log storage: QSPI open failed (begin=%u size=%lu expected=%lu).\n",
+        static_cast<unsigned>(beginOk),
+        static_cast<unsigned long>(flashSize),
+        static_cast<unsigned long>(LOG_FLASH_BYTES));
+  }
   logFlash.end();
-  logTransport.begin();
-  logTransport.runCommand(0xB9);
-  logTransport.end();
   pinMode(PIN_QSPI_CS, OUTPUT);
   digitalWrite(PIN_QSPI_CS, HIGH);
   return false;
@@ -124,9 +239,6 @@ static bool openFlash() {
 
 static void closeFlash() {
   logFlash.end();
-  logTransport.begin();
-  logTransport.runCommand(0xB9);
-  logTransport.end();
   pinMode(PIN_QSPI_CS, OUTPUT);
   digitalWrite(PIN_QSPI_CS, HIGH);
 }
@@ -140,7 +252,12 @@ static bool advancePastPendingWrite() {
   const bool readOk =
       logFlash.readBuffer(address, bytes, sizeof(bytes)) == sizeof(bytes);
   closeFlash();
-  if (!readOk) return false;
+  if (!readOk) {
+    if (storageDebugSerial()) {
+      Serial.println("Log storage: pending-write recovery read failed.");
+    }
+    return false;
+  }
 
   const bool completed =
       logBlockHasValidFrame(bytes) &&
@@ -156,21 +273,39 @@ static bool advancePastPendingWrite() {
     next.runtimeRemainderMs = metadata.pendingRemainderMs;
   }
   next.flags &= static_cast<uint8_t>(~LOG_META_WRITE_PENDING);
-  return writeMetadata(next);
+  const bool metadataWritten = writeMetadata(next);
+  if (!metadataWritten && storageDebugSerial()) {
+    Serial.println("Log storage: pending-write recovery metadata update failed.");
+  }
+  return metadataWritten;
 }
 
 static bool recoverInterruptedOperation() {
+  if (storageDebugSerial()) {
+    Serial.printf("Log storage: recovery flags=0x%02X.\n",
+                  static_cast<unsigned>(metadata.flags));
+  }
   if (metadata.flags & LOG_META_ERASE_PENDING) {
     const uint16_t slot = metadata.nextSlot;
     if (!openFlash()) return false;
     const bool erased = logFlash.eraseSector(
         (static_cast<uint32_t>(slot) * LOG_BLOCK_BYTES) / LOG_SECTOR_BYTES);
     closeFlash();
-    if (!erased) return false;
+    if (!erased) {
+      if (storageDebugSerial()) {
+        Serial.println("Log storage: pending-sector erase recovery failed.");
+      }
+      return false;
+    }
 
     LogStoreMetadata next = metadata;
     next.flags &= static_cast<uint8_t>(~LOG_META_ERASE_PENDING);
-    if (!writeMetadata(next)) return false;
+    if (!writeMetadata(next)) {
+      if (storageDebugSerial()) {
+        Serial.println("Log storage: erase recovery metadata update failed.");
+      }
+      return false;
+    }
   }
 
   if (metadata.flags & LOG_META_WRITE_PENDING) {
@@ -211,7 +346,7 @@ static bool commitActiveBlock() {
     return false;
   }
 
-  LogBlock1Hr block = activeBlock;
+  alignas(4) LogBlock1Hr block = activeBlock;
   block.bytes[0] = static_cast<uint8_t>(0xA0U | (activeBatteryLevel & 0x07U));
   block.bytes[1] = static_cast<uint8_t>(
       ((metadata.sessionId & 0x0FU) << 4) | (activeSummaryFlags & 0x0FU));
@@ -236,10 +371,15 @@ static bool commitActiveBlock() {
       storageHealthy = false;
       return false;
     }
-    const bool erased = logFlash.eraseSector(
-        (static_cast<uint32_t>(slot) * LOG_BLOCK_BYTES) / LOG_SECTOR_BYTES);
+    const uint32_t sector =
+        (static_cast<uint32_t>(slot) * LOG_BLOCK_BYTES) / LOG_SECTOR_BYTES;
+    const bool erased = logFlash.eraseSector(sector);
     closeFlash();
     if (!erased) {
+      if (storageDebugSerial()) {
+        Serial.printf("Log storage: commit failed erasing sector %lu.\n",
+                      static_cast<unsigned long>(sector));
+      }
       storageHealthy = false;
       return false;
     }
@@ -263,7 +403,7 @@ static bool commitActiveBlock() {
     return false;
   }
 
-  uint8_t verify[LOG_BLOCK_BYTES];
+  alignas(4) uint8_t verify[LOG_BLOCK_BYTES];
   const uint32_t address = static_cast<uint32_t>(slot) * LOG_BLOCK_BYTES;
   const uint8_t committedMagic = block.bytes[0];
   block.bytes[0] = 0xFFU;
@@ -271,20 +411,75 @@ static bool commitActiveBlock() {
     storageHealthy = false;
     return false;
   }
-  const bool writeOk =
-      logFlash.writeBuffer(address, block.bytes, sizeof(block.bytes)) ==
-          sizeof(block.bytes) &&
-      logFlash.writeBuffer(address, &committedMagic, 1) == 1 &&
-      logFlash.readBuffer(address, verify, sizeof(verify)) == sizeof(verify) &&
-      verify[0] == committedMagic &&
+  const uint32_t bodyBytes =
+      logFlash.writeBuffer(address, block.bytes, sizeof(block.bytes));
+  alignas(4) uint8_t stagedHeader[4] = {};
+  const uint32_t stagedHeaderBytes =
+      bodyBytes == sizeof(block.bytes)
+          ? logFlash.readBuffer(address, stagedHeader, sizeof(stagedHeader))
+          : 0;
+  alignas(4) uint8_t commitHeader[4] = {
+      committedMagic, block.bytes[1], block.bytes[2], block.bytes[3]};
+  const uint32_t commitHeaderBytes =
+      bodyBytes == sizeof(block.bytes)
+          ? logFlash.writeBuffer(address, commitHeader, sizeof(commitHeader))
+          : 0;
+  const uint32_t verifyBytes =
+      commitHeaderBytes == sizeof(commitHeader)
+          ? logFlash.readBuffer(address, verify, sizeof(verify))
+          : 0;
+  const bool magicMatches =
+      verifyBytes == sizeof(verify) && verify[0] == committedMagic;
+  const bool payloadMatches =
+      magicMatches &&
       memcmp(block.bytes + 1, verify + 1, sizeof(verify) - 1) == 0;
+  const bool writeOk =
+      bodyBytes == sizeof(block.bytes) &&
+      commitHeaderBytes == sizeof(commitHeader) &&
+      verifyBytes == sizeof(verify) && magicMatches && payloadMatches;
+  uint16_t firstMismatch = sizeof(block.bytes);
+  if (!payloadMatches && verifyBytes == sizeof(verify)) {
+    for (uint16_t i = 1; i < sizeof(block.bytes); i++) {
+      if (block.bytes[i] != verify[i]) {
+        firstMismatch = i;
+        break;
+      }
+    }
+  }
   closeFlash();
   if (!writeOk) {
+    if (storageDebugSerial()) {
+      Serial.printf(
+          "Log storage: commit write/verify failed (slot=%u body=%lu "
+          "bodyRead=%lu header=%lu read=%lu magicMatch=%u payloadMatch=%u "
+          "firstDiff=%u expected=%02X actual=%02X bodyHead=%02X-%02X-%02X-%02X).\n",
+          static_cast<unsigned>(slot),
+          static_cast<unsigned long>(bodyBytes),
+          static_cast<unsigned long>(stagedHeaderBytes),
+          static_cast<unsigned long>(commitHeaderBytes),
+          static_cast<unsigned long>(verifyBytes),
+          static_cast<unsigned>(magicMatches),
+          static_cast<unsigned>(payloadMatches),
+          static_cast<unsigned>(firstMismatch),
+          firstMismatch < sizeof(block.bytes)
+              ? static_cast<unsigned>(block.bytes[firstMismatch])
+              : 0U,
+          firstMismatch < sizeof(verify)
+              ? static_cast<unsigned>(verify[firstMismatch])
+              : 0U,
+          static_cast<unsigned>(stagedHeaderBytes > 0 ? stagedHeader[0] : 0U),
+          static_cast<unsigned>(stagedHeaderBytes > 1 ? stagedHeader[1] : 0U),
+          static_cast<unsigned>(stagedHeaderBytes > 2 ? stagedHeader[2] : 0U),
+          static_cast<unsigned>(stagedHeaderBytes > 3 ? stagedHeader[3] : 0U));
+    }
     storageHealthy = false;
     return false;
   }
 
   if (!advancePastPendingWrite()) {
+    if (storageDebugSerial()) {
+      Serial.println("Log storage: commit failed advancing block metadata.");
+    }
     storageHealthy = false;
     return false;
   }
@@ -303,6 +498,9 @@ static bool commitActiveBlock() {
 bool logStorageInit() {
   metadata = {};
   if (!InternalFS.begin()) {
+    if (storageDebugSerial()) {
+      Serial.println("Log storage init failed: InternalFS.begin().");
+    }
     storageHealthy = false;
     return false;
   }
@@ -316,6 +514,13 @@ bool logStorageInit() {
   const bool secondValid =
       readMetadataFile(LOG_META_PATHS[1], second, secondExists);
   const bool hadMetadata = firstValid || secondValid;
+  if (storageDebugSerial()) {
+    Serial.printf("Log storage metadata: A exists=%u valid=%u; B exists=%u valid=%u.\n",
+                  static_cast<unsigned>(firstExists),
+                  static_cast<unsigned>(firstValid),
+                  static_cast<unsigned>(secondExists),
+                  static_cast<unsigned>(secondValid));
+  }
 
   if (firstValid && secondValid) {
     metadata = static_cast<int32_t>(first.generation - second.generation) > 0
@@ -327,6 +532,9 @@ bool logStorageInit() {
     metadata = second;
   } else {
     if (firstExists || secondExists) {
+      if (storageDebugSerial()) {
+        Serial.println("Log storage init failed: metadata exists but neither copy is valid.");
+      }
       storageHealthy = false;
       return false;
     }
@@ -334,6 +542,9 @@ bool logStorageInit() {
     metadata.version = LOG_META_VERSION;
     metadata.sessionId = 0;
     if (!writeMetadata(metadata)) {
+      if (storageDebugSerial()) {
+        Serial.println("Log storage init failed: could not create initial metadata.");
+      }
       storageHealthy = false;
       return false;
     }
@@ -348,6 +559,9 @@ bool logStorageInit() {
       LogStoreMetadata next = metadata;
       next.sessionId = static_cast<uint8_t>((metadata.sessionId + 1U) & 0x0FU);
       if (!writeMetadata(next)) {
+        if (storageDebugSerial()) {
+          Serial.println("Log storage init failed: could not persist new session.");
+        }
         storageHealthy = false;
         return false;
       }
@@ -364,6 +578,13 @@ bool logStorageInit() {
   frameDbpTemp = NAN;
   memset(activeBlock.bytes, 0xFF, sizeof(activeBlock.bytes));
   storageHealthy = recoverInterruptedOperation();
+  if (storageDebugSerial()) {
+    Serial.printf("Log storage init %s: blocks=%u nextSlot=%u session=%u.\n",
+                  storageHealthy ? "healthy" : "unhealthy",
+                  static_cast<unsigned>(metadata.blockCount),
+                  static_cast<unsigned>(metadata.nextSlot),
+                  static_cast<unsigned>(metadata.sessionId));
+  }
   return storageHealthy;
 }
 
@@ -469,7 +690,6 @@ bool logStorageIsHealthy() {
 void shutdownOnboardFlash() {
   if (flashReading) logStorageEndRead();
   logTransport.begin();
-  logTransport.runCommand(0xB9);
   logTransport.end();
   pinMode(PIN_QSPI_CS, OUTPUT);
   digitalWrite(PIN_QSPI_CS, HIGH);

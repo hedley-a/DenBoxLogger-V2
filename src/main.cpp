@@ -57,7 +57,7 @@ bool transitionTo(LoggerState nextState) {
   // Validate transition against allowed bitmask
   uint8_t fromIdx = static_cast<uint8_t>(sys.state);
   if ((STATE_TABLE[fromIdx].allowedMask & stateBit(nextState)) == 0) {
-    if (sys.dumpEnabled) {
+    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
       Serial.printf("INVALID TRANSITION: %d -> %d\n", fromIdx, static_cast<int>(nextState));
     }
     return false;
@@ -142,9 +142,8 @@ void setup() {
   sys.state      = LoggerState::BOOT;
   loopTaskHandle = xTaskGetCurrentTaskHandle();
 
-  // 1. Put unused pins, ADC rails, and onboard QSPI flash into lowest-power state
+  // 1. Prepare unused pins and ADC rails.
   configureHardwarePins();
-  shutdownOnboardFlash();
 
   // 2. Check D7 reed switch immediately; keep UART powered down if in field mode
   if (isDebugSwitchClosed()) {
@@ -155,6 +154,7 @@ void setup() {
   if (!logStorageInit() && sys.dumpEnabled) {
     Serial.println("Log storage initialization failed.");
   }
+  shutdownOnboardFlash();
 
   // 3. Initialize I2C bus and SoftDevice BLE peripheral stack
   Wire.begin();
@@ -185,6 +185,7 @@ void loop() {
 
   // Check for D7 switch state changes (woken via PORT SENSE ISR or polled)
   handleDumpPinState();
+  printPendingBleDebugLog();
 
   uint32_t loopStartMs = millis();
   if (sys.fault) {
@@ -238,7 +239,13 @@ void loop() {
     // ------------------------------------------------------------------------
     case LoggerState::READ: {
       if (!ble.connected)  { transitionTo(LoggerState::LOG);   break; }
-      if (sys.reqDownload) { transitionTo(LoggerState::DWNLD); break; }
+      if (sys.reqDownload) {
+        if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+          Serial.println("BLE download: transitioning READ -> DWNLD.");
+        }
+        transitionTo(LoggerState::DWNLD);
+        break;
+      }
       if (sys.reqSetup)    { transitionTo(LoggerState::SETUP); break; }
 
       runSensorCycle(loopStartMs);
