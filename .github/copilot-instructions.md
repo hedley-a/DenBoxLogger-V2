@@ -192,7 +192,7 @@ Delta syncing is a field-transfer optimization, not a substitute for ring-buffer
 • Use Cloudflare Tunnel or an equivalent private origin only as an implementation option; do not expose the origin server directly.  \
 • Verify the Cloudflare Access assertion and operator identity server-side. Do not trust an email or JWT claim without signature verification.  \
 • Assign a UUID idempotency key to each batch and include `X-Payload-Hash: SHA-256` for integrity verification.  \
-• Use idempotent database inserts keyed by device, session, block index, and timestamp as appropriate.
+• Use idempotent database inserts keyed by device, session, block index, and timestamp as appropriate.  \
 • On successful commit, the server returns a signed receipt. The PWA then stores the receipt and advances `T1` only after the logger accepts/verifies it.  \
 • If Cloudflare authentication expires while offline, the PWA must surface re-authentication and resume only after the operator confirms upload.
 
@@ -222,7 +222,7 @@ Store up to 6 BLE bonds with least-recently-used eviction (SECMODE_ENC_WITH_MITM
   Persist data in IndexedDB and provide an explicit export/backup;  \
   Only advance a download position after the complete transfer is verified and saved.
 
-### 5.2 GATT Service & Characteristic Map
+### 5.2 GATT (Generic Attribute Profile) Service & Characteristic Map
 
 
 Characteristic	Size	Properties & Security	Consumer	Behavior & Packet Framing
@@ -232,7 +232,11 @@ Characteristic	Size	Properties & Security	Consumer	Behavior & Packet Framing
 4. Control (0x567A)	64 B max	Write + Notify (ENC_WITH_MITM)	Web Bluetooth PWA	Time sync, +5-minute session, download start, per-block ACK, status/count, and completion opcodes.
 5. History Transfer (0x567B)	19 B notify / 3 B request	Write + Notify (ENC_WITH_MITM)	Web Bluetooth PWA	Request `[0x01, block_index_u16_le]`; receive each 128-byte block as eight 19-byte notifications `[block_index_u16_le, chunk_index, 16 data bytes]`; ACK each complete block with control opcode `0x09`. Control status `0x0A` carries the block count; `0x0B` reports an error. Verify whether the current PWA is using full-history or confirmed delta download before describing its behavior.
 
-The hourly QSPI ring uses 16,384 128-byte slots. The active RAM block is committed when full or when a download starts; erased-sector rotation and a two-copy LittleFS metadata journal protect slot allocation. The shared Browser automation context does not expose `navigator.bluetooth`; diagnose browser BLE on the operator's supported Chrome/Bluefy installation instead.
+The hourly QSPI ring uses 16,384 128-byte slots.  \
+ Active RAM block is committed when full or when a download starts;   \
+ erased-sector rotation and a two-copy LittleFS metadata journal protect slot allocation.  \
+ The shared Browser automation context does not expose `navigator.bluetooth`;   \
+ diagnose browser BLE on the operator's supported Chrome/Bluefy installation instead.
 
 ### 5.3 End-to-End Security & Cloud Sync Pipeline
 
