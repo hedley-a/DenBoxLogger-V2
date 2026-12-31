@@ -1,19 +1,19 @@
 markdown
-# Pine Marten Den Box Temperature Logger (`KiCad-DBL-V2`)
+# Pine Marten Den Box Temperature Logger (`DBL-V2`)
 ## Master Design, Build, & Software Development Specification
 
 ---
 
 ## 1. Executive Summary & Project Objectives
 
-The **Den Box Logger (`DBL` / `KiCad-DBL-V2`)** is a custom, ultra-low-power, data logger designed to monitor Pine Marten den boxes. Building upon the Joyce rate-of-change occupancy methodology, the system combines internal  thermistors with an external ambient reference to detect animal entry/exit events and heat stress risks to nursing females and kits.
+**Den Box Logger (`DBL-V2`)** is a custom data logger designed to monitor Pine Marten den boxes. Building upon the Joyce rate-of-change occupancy method, the system combines internal  thermistors with an external ambient reference to detect animal entry/exit events and heat stress risks to nursing females and kits.
 
 ### 1.1 Core Design Objectives
-* **Occupancy & Thermal Risk Detection:** Log internal nest temperature (`DBP`)at 0.1 C temeprature and  1-minute time resolution, upper solar-gain temperature (`TOP`), ambient enclosure temperature (`AMB`),at 0.2 C resolution 4-minute sample period, DBP data is used to compute real-time rate-of-change derivatives ($R_i$ and $Z_i$).
-* **Multi-Year Autonomy:** Achieve **> 2–4 years battery life** on 2× AAA $\text{LiFeS}_2$ cells with an average sleep current $< 35\,\mu\text{A}$ (target $\sim 9\,\mu\text{A}$).
+* **Occupancy & Thermal Risk Detection:** Log internal nest temperature (`DBP`)at 0.1 C temeprature and  1-minute time resolution, upper solar-gain temperature (`TOP`)and ambient temperature (`AMB`),at 0.2 C resolution 4-minute sample period, DBP data is used to compute real-time rate-of-change derivatives ($R_i$ and $Z_i$).
+* **Multi-Year Autonomy:** Achieve **> 2–4 years battery life** on 2× AAA $\text{LiFeS}_2$ cells with an average current $< 35\,\mu\text{A}$.
 * **High-Capacity Local Storage:** Store **~341 days (8,192 hours)** of records on the onboard 2 MB QSPI flash (`P25Q16H`) in a crash-resilient circular ring buffer.
-* **Remote Wireless Readout:** Support offline field downloads at **15–40 m range** via a **Web Bluetooth PWA** (Android Chrome / iOS Bluefy) and automated hourly telemetry via an **ESP32-S3 MQTT Gateway** (or optional NB-IoT link).
-* **Wildlife Safety & Ruggedness:** IP65 waterproof under-box enclosure with internal stainless-steel probes secured via stainless clips/screws—zero exposed wiring inside the den chamber.
+* **Remote Wireless Readout:** Support offline field downloads at **20 m range** via a **Web Bluetooth PWA** (Android Chrome / iOS Bluefy) and automated hourly telemetry via a **Gateway** ESP32-S3 (dev) or optional NB-IoT link (field).
+* **Wildlife Safety & Ruggedness:** IP65 waterproof under-box enclosure with internal stainless-steel probes secured via stainless clips/screws inside the den chamber.
 * **Cryptographic Security:** Enforce LE Secure Connections (6-digit static passkey + bonding), signed OTA firmware updates, Cloudflare Access Zero-Trust PWA hosting, and dual-watermark cloud sync auditing.
 
 ### 1.2 Commercial Benchmark Comparison
@@ -34,9 +34,9 @@ Commercial loggers fail the project's storage, thermal response time, and remote
 ### 2.1 Mechanical Assembly & Probe Layout
 * **Under-Box Enclosure:** IP65 grey polycarbonate enclosure mounted beneath the den box base, painted/camouflaged to match timber, flanked by wooden support blocks to protect the housing during transport and installation.
 * **Sensor Probes:**
-  * **Den Box Probe (`DBP` / `DB1`):** Stainless steel 10k NTC probe projecting **80 mm** upward through the box base alongside an internal vertical baffle near the nest chamber. Secured with stainless steel P-clips and screws. (A single 80 mm probe is sufficient for pure occupancy detection).
+  * **Den Box Probe (`DBP` / `DB1`):** Stainless steel 10k NTC probe projecting **80 mm** upward through the box base alongside an internal vertical baffle near the nest chamber. Secured with stainless steel P-clips and screws. (After initial evaluation the single 80 mm probe may be sufficient for both occupancy and top monitoring).
   * **Top Extreme Probe (`TOP` / `TP2`):** Longer stainless steel 10k NTC probe (~280 mm projection) mounted higher on the internal baffle to detect solar overheating.
-  * **Enclosure Sensor (`ENC` / `AMB`):** Onboard I2C digital sensor (`TMP102` / optional `SHT41`) inside the under-box enclosure providing the external ambient reference.
+  * **Enclosure Sensor (`ENC` / `AMB`):** Onboard I2C digital sensor (`TMP102`) inside the under-box enclosure providing the external ambient reference.
 
 ### 2.2 MCU & Toolchain Constraints
 * **Target Hardware:** Seeed Studio XIAO nRF52840 (Standard edition — 64 MHz ARM Cortex-M4F, 2 MB onboard QSPI flash `P25Q16H`).
@@ -80,7 +80,10 @@ To separate biological occupancy from diurnal ambient change without floating-po
 3. **Confidence Scoring (`occ_flags`, 5 bits):**
    * **Entry Events (Positive Score `+1` to `+10`):** Rapid positive $Z_i$ combined with stable or falling `AMB` yields high confidence (`80%–100%`); rising $Z_i$ concurrent with rising `AMB` (solar gain) yields low confidence (`10%–20%`).
    * **Exit Events (Negative Score `-1` to `-10`):** Rapid negative $Z_i$ cooling profile.
-   * **Test Harness Calibration:** Thresholds are tuned using the ESP32-S3 test gateway running pseudo-random heater profiles (`5.0 W`, `3.5 W`, `2.0 W` steps, `1.0–6.0 h` random intervals) published to MQTT/Grafana (`r-der`, `z-der`).
+   * **Test Calibration:** Thresholds are tuned using the ESP32-S3 test gateway running pseudo-random heater profiles (`5.0 W`, `3.5 W`, `2.0 W` steps, `1.0–6.0 h` random intervals) published to MQTT/Grafana (`r-der`, `z-der`).
+3. **Z- Data export:**
+   * As the R+Z deratives can be regenerated from the raw data, Only the confidence score will be recored in Flash, The intention being that this information can then be displayed graphically in the web-app after down-loading data. 
+  
 
 ---
 
@@ -98,10 +101,10 @@ All multi-byte integers are **Little-Endian**. To exceed **2 years of local stor
 | **Minute 2** | `[15:8]` `TOP - DBP0` Delta (8b signed) | `[7]` **`SYNC = 0`**<br>`[6:0]` `DBP` Delta (7b signed) | • **`TOP - DBP0` (8b signed):** `-25.4°C` to `+25.4°C` @ `0.2°C` (`-127..+127`; `-128` = Fault)<br>• **`DBP` Delta vs Min 1 (7b signed):** `-6.4°C` to `+6.3°C` @ `0.1°C` (`-64..+63`) |
 | **Minute 3** | `[15:12]` `frame_cnt` (`0..14`)<br>`[11:8]` System Error Flags (4b) | `[7]` **`SYNC = 0`**<br>`[6:0]` `DBP` Delta (7b signed) | • **`frame_cnt` (4b):** Rolling superframe index `0..14` (pinpoints exact 4-min slot)<br>• **`Error Flags` (4b):** `0x08` `ERR_BROWNOUT`, `0x04` `ERR_WATCHDOG`, `0x02` `ERR_FLASH`, `0x01` `ERR_CLOCK_BLE` *(never `0xF`)*<br>• **`DBP` Delta vs Min 2 (7b signed):** `-6.4°C` to `+6.3°C` @ `0.1°C` (`-64..+63`) |
 
-> **Why `0xFFFF` Unwritten-Flash Detection Works Natively:** Erased NOR flash reads `0xFFFF`. Because `SYNC` (Bit 7) is `0` in Minutes 1–3, and Minute 0 never simultaneously hits `Occupancy = -1` and `DBP >= +49.6°C`, `0xFFFF` is an impossible valid sample—allowing instant detection of partial RAM flushes or interrupted flash writes without per-frame CRC overhead.
+> **`0xFFFF` Unwritten-Flash Detection Works Natively:** Erased NOR flash reads `0xFFFF`. Because `SYNC` (Bit 7) is `0` in Minutes 1–3, and Minute 0 never simultaneously hits `Occupancy = -1` and `DBP >= +49.6°C`, `0xFFFF` is invalid sample—allowing detection of partial RAM flushes or interrupted flash writes without per-frame CRC overhead.
 
 ### 4.2 128-Byte Hourly Flash Block Layout (`LogBlock1Hr_t`, `__attribute__((packed))`)
-Two 128-byte blocks pack cleanly into each 256-byte QSPI flash page (`32` blocks per 4 KB erase sector):
+Two 128-byte blocks pack into each 256-byte QSPI flash page (`32` blocks per 4 KB erase sector):
 
 | Offset | Size | Field | Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -111,15 +114,13 @@ Two 128-byte blocks pack cleanly into each 256-byte QSPI flash page (`32` blocks
 | `0x04` | 4 B | `timestamp` | `uint32_t` | Unix epoch (UTC seconds) at Minute 0 of the hour (`0xFFFFFFFF` if unanchored after hard power loss). |
 | `0x08` | 120 B | `samples[60]` | `uint16_t` | 15 × 4-minute superframes (`60 × 2 bytes` = exact 1.00 hour). |
 
-*(Note: Optional quarterly `%RH` from `SHT41` or `CRC-16` can be appended as a 132-byte/130-byte block variant if populated, reducing capacity marginally from `682` to `~662` days).*
-
 
 ### 4.3 Retained RAM, Crash Recovery, & Backward Time Anchoring
 
-• .noinit Staging Buffer: Stage the active hour's FlashPage_t in a .noinit RAM section protected by a magic header and CRC, with NRF_POWER->RAM[n].POWER retention enabled during System ON sleep.
-• Boot Cause Inspection (NRF_POWER->RESETREAS): Read and clear RESETREAS immediately at boot:
-	• Soft / Watchdog Reset (DOG or SREQ): RTC and .noinit RAM survive. Calculate missed_minutes from the surviving RTC, backfill skipped slots with raw_dbp = 1023, and continue the current page.
-	• Hard Power-Loss Reset (RESETPIN / OFF / Brown-out): RTC resets to 0. Increment session_id, set sync_epoch = 0xFFFFFFFF, reset start_idx = 0, and begin a fresh page.
+• .noinit Staging Buffer: Stage the active hour's FlashPage_t in a .noinit RAM section protected by a magic header and CRC, with NRF_POWER->RAM[n].POWER retention enabled during System ON sleep.\
+• Boot Cause Inspection (NRF_POWER->RESETREAS): Read and clear RESETREAS immediately at boot:\ 
+	• Soft / Watchdog Reset (DOG or SREQ): RTC and .noinit RAM survive. Calculate missed_minutes from the surviving RTC, backfill skipped slots with raw_dbp = 1023, and continue the current page.\
+	• Hard Power-Loss Reset (RESETPIN / OFF / Brown-out): RTC resets to 0. Increment session_id, set sync_epoch = 0xFFFFFFFF, reset start_idx = 0, and begin a fresh page.\
 	• POFCON Brown-Out Guard: Configure NRF_POWER->POFCON to trigger an interrupt just before flash-write voltage cutoff so the partial RAM page is flushed cleanly to QSPI.
 • Backward Timestamp & TCXO Drift Reconstruction (Host/PWA):
 	• When a phone/gateway connects at true time $T_{\text{sync}}$ and reads device uptime $U_{\text{mins}}$, any unanchored session (sync_epoch == 0xFFFFFFFF) is resolved backward: $\text{Session_Epoch} = T_{\text{sync}} - (U_{\text{mins}} \times 60)$.
