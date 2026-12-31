@@ -117,14 +117,13 @@ Two 128-byte blocks pack into each 256-byte QSPI flash page (`32` blocks per 4 K
 
 ### 4.3 Retained RAM, Crash Recovery, & Backward Time Anchoring
 
-• .noinit Staging Buffer: Stage the active hour's FlashPage_t in a .noinit RAM section protected by a magic header and CRC, with NRF_POWER->RAM[n].POWER retention enabled during System ON sleep.\
-• Boot Cause Inspection (NRF_POWER->RESETREAS): Read and clear RESETREAS immediately at boot:\ 
-	• Soft / Watchdog Reset (DOG or SREQ): RTC and .noinit RAM survive. Calculate missed_minutes from the surviving RTC, backfill skipped slots with raw_dbp = 1023, and continue the current page.\
-	• Hard Power-Loss Reset (RESETPIN / OFF / Brown-out): RTC resets to 0. Increment session_id, set sync_epoch = 0xFFFFFFFF, reset start_idx = 0, and begin a fresh page.\
-	• POFCON Brown-Out Guard: Configure NRF_POWER->POFCON to trigger an interrupt just before flash-write voltage cutoff so the partial RAM page is flushed cleanly to QSPI.
-• Backward Timestamp & TCXO Drift Reconstruction (Host/PWA):
-	• When a phone/gateway connects at true time $T_{\text{sync}}$ and reads device uptime $U_{\text{mins}}$, any unanchored session (sync_epoch == 0xFFFFFFFF) is resolved backward: $\text{Session_Epoch} = T_{\text{sync}} - (U_{\text{mins}} \times 60)$.
-	• Between two consecutive sync anchors $(R_1, T_1)$ and $(R_2, T_2)$, the host applies linear crystal drift correction (and optional thermal curve compensation using logged AMB temperature) to align records onto exact :00 UTC minute marks.
+  * **.noinit Staging Buffer:** Stage the active hour's FlashPage_t in a .noinit RAM section protected by a magic header and CRC, with NRF_POWER->RAM[n].POWER retention enabled during System ON sleep.\
+  * ** Boot Cause Inspection** (NRF_POWER->RESETREAS): Read and clear RESETREAS immediately at boot:\ ** Soft / Watchdog Reset** (DOG or SREQ): RTC and .noinit RAM survive. Calculate missed_minutes from the surviving RTC, backfill skipped slots with raw_dbp = 1023, and continue the current page.\
+  * **Hard Power-Loss Reset:** (RESETPIN / OFF / Brown-out): RTC resets to 0. Increment session_id, set sync_epoch = 0xFFFFFFFF, reset start_idx = 0, and begin a fresh page.\
+	* **POFCON Brown-Out Guard:** Configure NRF_POWER->POFCON to trigger an interrupt just before flash-write voltage cutoff so the partial RAM page is flushed cleanly to QSPI.\
+  * **Backward Timestamp & TCXO Drift:** Reconstruction (Host/PWA):
+	• When a phone/gateway connects at true time $T_{\text{sync}}$ and reads device uptime $U_{\text{mins}}$, any unanchored session (sync_epoch == 0xFFFFFFFF) is resolved backward: $\text{Session_Epoch} = T{\text{sync}} - (U{\text{mins}} \times 60)$.
+	• Between two consecutive sync anchors $(R_1, T_1)$ and $(R_2, T_2)$, the host applies linear crystal drift correction to align records onto exact :00 UTC minute marks.
 
 ### 4.4 Persisting batt_hours Across Battery Swaps & Reboots
 
