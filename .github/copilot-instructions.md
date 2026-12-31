@@ -122,7 +122,7 @@ Two 128-byte blocks pack into each 256-byte QSPI flash page (`32` blocks per 4 K
   * **Hard Power-Loss Reset:** (RESETPIN / OFF / Brown-out): RTC resets to 0. Increment session_id, set sync_epoch = 0xFFFFFFFF, reset start_idx = 0, and begin a fresh page.\
 	* **POFCON Brown-Out Guard:** Configure NRF_POWER->POFCON to trigger an interrupt just before flash-write voltage cutoff so the partial RAM page is flushed cleanly to QSPI.\
   * **Backward Timestamp & TCXO Drift:** Reconstruction (Host/PWA):
-	• When a phone/gateway connects at true time $T_{\text{sync}}$ and reads device uptime $U_{\text{mins}}$, any unanchored session (sync_epoch == 0xFFFFFFFF) is resolved backward: $\text{Session_Epoch} = T{\text{sync}} - (U{\text{mins}} \times 60)$.
+	• When a phone/gateway connects at true time $T_{\text{sync}}$ and reads device uptime $U_{\text{mins}}$, any unanchored session (sync_epoch == 0xFFFFFFFF) is resolved backward: $\text{Session_Epoch} = T_{\text{sync}} - (U_{\text{mins}} \times 60)$.
 	• Between two consecutive sync anchors $(R_1, T_1)$ and $(R_2, T_2)$, the host applies linear crystal drift correction to align records onto exact :00 UTC minute marks.
 
 ### 4.4 Persisting batt_hours Across Battery Swaps & Reboots
@@ -150,12 +150,12 @@ Two-point host drift calibration should store monotonic device uptime/sample cou
 
 ### 4.6 Temperature and Time Compensation
 
-• The nRF52840 32.768 kHz clock is expected to drift with temperature; TMP102 is available as an additional temperature reference when its location and timing permit valid compensation.
-• Prefer host-side drift reconstruction between BLE/NTP sync anchors: keep one-minute sampling monotonic on the MCU and apply drift correction only when exporting.
-• Real-time compensation is optional and requires a calibrated, device-specific look-up or curve. Do not add it without validation against an external reference.
-• A sync-anchor record may be appended to LittleFS metadata/logging storage for later analysis. It should contain monotonic uptime/sample count plus true epoch, using fixed-width little-endian fields and integrity protection. It must not rewrite or invalidate the hourly 128-byte ring layout.
-• A sync event sets the live snapshot/status clock-sync state and may set `ERR_CLOCK_BLE` or a separate sync marker only in a format already defined by the packed record specification.
-• Exported CSV/Grafana timestamps remain clearly marked `unanchored` until at least one valid phone/gateway epoch anchor exists.
+* **The nRF52840 32.768 kHz clock will drift with temperature;** TMP102 close to XIAO allows temperature compensation.
+• Prefer host-side drift reconstruction between BLE/NTP sync anchors: keep one-minute sampling monotonic on the MCU and apply drift correction only when exporting.\
+• Real-time compensation is optional and requires a calibrated, device-specific look-up or curve. Do not add it without validation against an external reference.\
+• A sync-anchor record may be appended to LittleFS metadata/logging storage for later analysis. It should contain monotonic uptime/sample count plus true epoch, using fixed-width little-endian\ fields and integrity protection. It must not rewrite or invalidate the hourly 128-byte ring layout.
+• A sync event sets the live snapshot/status clock-sync state and may set `ERR_CLOCK_BLE` or a separate sync marker only in a format already defined by the packed record specification.\
+• Exported CSV/Grafana timestamps remain clearly marked `unanchored` until at least one valid phone/gateway epoch anchor exists.\
 
 Readout timestamp correction and minute resampling:
 1. For two consecutive sync anchors \((R_1,T_1)\) and \((R_2,T_2)\), map a sample's monotonic device time \(r\) to true time with \(T(r)=T_1+(r-R_1)\times (T_2-T_1)/(R_2-R_1)\). The device-time values and anchors must use the same units and uninterrupted reset/session segment.
