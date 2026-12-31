@@ -150,14 +150,18 @@ Two-point host drift calibration should store monotonic device uptime/sample cou
 
 ### 4.6 Temperature and Time Compensation
 
-* **The nRF52840 32.768 kHz clock will drift with temperature;** TMP102 close to XIAO potentially allows for temperature compensation.
-• Temperature compensation is not inherently more accurate on-device than on the host: accuracy depends on a calibrated oscillator-rate-versus-temperature model and a temperature trace. Apply the rate correction to elapsed-time conversion, using live TMP102 readings on-device or stored readings on the host, while retaining raw monotonic RTC/sample counts and sync anchors.\
-• A lookup table or curve must be calibrated against an independent, sufficiently accurate time/frequency reference over the intended operating range (at least -20°C to +40°C), with thermal stabilization and both heating and cooling runs. Log the TMP102 reading and clock error; account for the TMP102-to-crystal temperature difference and lag. Single results would establish feasibility only and must not be generalized to all units without repeat-unit validation.\
-• Two-anchor linear correction estimates only the average clock rate between anchors; anchors alone cannot resolve intra-interval diurnal temperature-driven drift. Reconstructing that variation requires integrating the calibrated temperature-derived rate correction over the interval. Use sync anchors to validate or correct accumulated offset, not as a substitute for temperature observations.\
-• For our application, two-point sync-anchor correction should be sufficient: residual midpoint timestamp error is in the order of tens of seconds, potentially about a minute over a six-month interval with seasonal temperature variation, is acceptable. No point in real-time temperature compensation to reduce this residual unless accuracy requirements change or measurements show larger errors.\
+* **The nRF52840 32.768 kHz clock will drift with temperature;** TMP102 close to XIAO potentially allows for temperature compensation.  \
+• Temperature compensation is not inherently more accurate on-device than on the host: accuracy depends on a calibrated oscillator-rate-versus-temperature model and a temperature trace.  \ 
+Apply the rate correction to elapsed-time conversion, using live TMP102 readings on-device or stored readings on the host, while retaining raw monotonic RTC/sample counts and sync anchors.  \
+• A lookup table must be calibrated against an independent, accurate time/frequency reference over the intended operating range (at least -20°C to +40°C).  \
+Log the TMP102 reading and clock error; account for the TMP102-to-crystal temperature difference and lag. Single results would establish feasibility only and must not be generalized to all units without repeat-unit validation.  \
+• Two-anchor linear correction estimates only the average clock rate between anchors; anchors alone cannot resolve intra-interval diurnal temperature-driven drift. Reconstructing that variation requires integrating the calibrated temperature-derived rate correction over the interval. Use sync anchors to validate or correct accumulated offset, not as a substitute for temperature observations.  \
+* **For our application**, two-point sync-anchor correction should be sufficient:  \
+ Residual midpoint timestamp error is in the order of tens of seconds, potentially about a minute over a six-month interval with seasonal temperature variation.  \
+ No point in real-time temperature compensation to reduce this residual unless accuracy requirements change or measurements show larger errors.  \
 • A sync-anchor record may be appended to LittleFS metadata/logging storage for later analysis. It should contain monotonic uptime/sample count plus true epoch, using fixed-width little-endian\ fields and integrity protection. It must not rewrite or invalidate the hourly 128-byte ring layout.
 • A sync event sets the live snapshot/status clock-sync state and may set `ERR_CLOCK_BLE` or a separate sync marker only in a format already defined by the packed record specification.\
-• Exported CSV/Grafana timestamps remain clearly marked `unanchored` until at least one valid phone/gateway epoch anchor exists.\
+• Exported CSV/Grafana timestamps remain clearly marked `unanchored` until at least one valid phone/gateway epoch anchor exists.  \
 
 Readout timestamp correction and minute resampling:
 1. For two consecutive sync anchors \((R_1,T_1)\) and \((R_2,T_2)\), map a sample's monotonic device time \(r\) to true time with \(T(r)=T_1+(r-R_1)\times (T_2-T_1)/(R_2-R_1)\). The device-time values and anchors must use the same units and uninterrupted reset/session segment.
@@ -177,19 +181,19 @@ Delta syncing is a field-transfer optimization, not a substitute for ring-buffer
 5. Use block indices and ring/session boundaries for transfer progress, not wall-clock timestamps alone.
 
 Essential browser safeguards:
-• Call `navigator.storage.persist()` during PWA initialization and provide a Home Screen/add-to-Homescreen path where supported.
-• Persist downloaded/pending records in IndexedDB and provide explicit JSON/CSV export through the browser Share/Save sheet.
-• Do not assume persistent-storage or cache-eviction protection where the browser does not support it.
+• Call `navigator.storage.persist()` during PWA initialization and provide a Home Screen/add-to-Homescreen path where supported.  \
+• Persist downloaded/pending records in IndexedDB and provide explicit JSON/CSV export through the browser Share/Save sheet.  \
+• Do not assume persistent-storage or cache-eviction protection where the browser does not support it.  \
 
 Server migration:
-• Replace static site metadata reads with authenticated `/api/sites` only in the future server phase.
+• Replace static site metadata reads with authenticated `/api/sites` only in the future server phase.  \
 • Queue immutable log batches in IndexedDB and upload through `/api/upload` while online.
-• Use Cloudflare Tunnel or an equivalent private origin only as an implementation option; do not expose the origin server directly.
-• Verify the Cloudflare Access assertion and operator identity server-side. Do not trust an email or JWT claim without signature verification.
-• Assign a UUID idempotency key to each batch and include `X-Payload-Hash: SHA-256` for integrity verification.
+• Use Cloudflare Tunnel or an equivalent private origin only as an implementation option; do not expose the origin server directly.  \
+• Verify the Cloudflare Access assertion and operator identity server-side. Do not trust an email or JWT claim without signature verification.  \
+• Assign a UUID idempotency key to each batch and include `X-Payload-Hash: SHA-256` for integrity verification.  \
 • Use idempotent database inserts keyed by device, session, block index, and timestamp as appropriate.
-• On successful commit, the server returns a signed receipt. The PWA then stores the receipt and advances `T1` only after the logger accepts/verifies it.
-• If Cloudflare authentication expires while offline, the PWA must surface re-authentication and resume only after the operator confirms upload.
+• On successful commit, the server returns a signed receipt. The PWA then stores the receipt and advances `T1` only after the logger accepts/verifies it.  \
+• If Cloudflare authentication expires while offline, the PWA must surface re-authentication and resume only after the operator confirms upload.  \
 
 
 ## 5. BLE Multi-Central GATT & Security Architecture
@@ -197,20 +201,25 @@ Server migration:
 
 ### 5.1 Connection & Advertising State Machine
 
-• Multi-Central Support: Initialize Bluefruit.begin(3, 0) to allow up to 3 simultaneous connections (e.g., ESP32 Gateway + Lead Technician phone + Assistant phone) and store up to 6 BLE bonds with least-recently-used eviction (SECMODE_ENC_WITH_MITM, LE Secure Connections, 6-digit static passkey).
-• Advertising and pairing modes:
-	1. Normal Field Mode (D7 == HIGH, Bonded): Advertise for 1 second at 200 ms intervals every 20 seconds. Pre-bonded devices auto-connect and encrypt via AES-CCM.
-	2. Magnet Provisioning Mode (D7 / P1.12 active-low): Hold LOW continuously for more than 1 second to start continuous 100 ms pairing advertising. When the magnet is removed, stop provisioning advertising promptly and return to normal field bursts. Magnet holds never clear bonds.
-	3. Optional Slow Onboarding Mode: A longer advertising window about every two minutes may be offered to allow a patient operator to pair a new device without holding the magnet. Keep this disabled unless deliberately implemented and measure its power cost.
-	• App-driven provisioning, if implemented, must use a distinct authenticated control opcode; do not repurpose `0x01`, which is the existing +5-minute session command.
-	• Allow the Bluetooth OS pairing/passkey flow to complete explicitly; never attempt to pair or trust a new device silently. Keep up to six bonds and evict the least-recently-used bond only when provisioning a new device at capacity.
+• Multi-Central Support: Initialize Bluefruit.begin(3, 0) to allow up to 3 simultaneous connections (e.g., ESP32 Gateway + Lead Technician phone + Assistant phone).  \ 
+Store up to 6 BLE bonds with least-recently-used eviction (SECMODE_ENC_WITH_MITM, LE Secure Connections, 6-digit static passkey).  \
+• Advertising and pairing modes:  \
+	1. Normal Field Mode (D7 == HIGH, Bonded): Advertise for 1 second at 200 ms intervals every 20 seconds. Pre-bonded devices auto-connect and encrypt via AES-CCM.  \
+	2. Magnet Provisioning Mode (D7 / P1.12 active-low): Hold LOW continuously for more than 1 second to start continuous 100 ms pairing advertising.   \
+  When the magnet is removed, stop provisioning advertising promptly and return to normal field bursts. Magnet holds never clear bonds.  \
+	3. Optional Slow Onboarding Mode: A longer advertising window about every two minutes may be offered to allow a patient operator to pair a new device without holding the magnet. Keep this disabled unless deliberately implemented and measure its power cost.  \
+	• App-driven provisioning, if implemented, must use a distinct authenticated control opcode; do not repurpose `0x01`, which is the existing +5-minute session command.  \
+	• Allow the Bluetooth OS pairing/passkey flow to complete explicitly; never attempt to pair or trust a new device silently. Keep up to six bonds and evict the least-recently-used bond only when provisioning a new device at capacity.  \
 • Operator workflow and compatibility:
-	• Use the DBL Web App in Chrome on Android; iOS readout requires the Bluefy browser. BLE connection and local download do not require mobile-data service. The PWA must already be loaded/cached if it is to be used offline.
-	• On first pairing, the operator completes the system Bluetooth passkey prompt using the fleet's configured shared six-digit passkey. Keep the actual passkey out of tracked source files and load it from local secrets/configuration; do not log or expose it in the web app.
-	• A logger can retain up to six bonded devices; this bond count is separate from the number of simultaneous BLE connections supported by the firmware. Bonded devices should reconnect without re-entering the passkey.
-	• Normal field mode uses brief advertising bursts to conserve battery; expect a bonded device to connect within roughly 15–30 seconds under typical conditions. New-device pairing requires explicit operator action and provisioning mode, normally by holding the magnet.
-	• After connection, the app displays current DBP/TOP/AMB temperatures, battery voltage, and BLE signal quality (RSSI). Show the occupancy summary when the required samples are available. Treat 30–40 m as a field range target to validate, not a guaranteed range.
-	• The Download action saves the logger's records locally on the phone for offline use. Persist data in IndexedDB and provide an explicit export/backup; only advance a download position after the complete transfer is verified and saved.
+	• Use the DBL Web App in Chrome on Android; iOS readout requires the Bluefy browser. BLE connection and local download do not require mobile-data service. The PWA must already be loaded/cached if it is to be used offline.  \
+	• On first pairing, the operator completes the system Bluetooth passkey prompt using the fleet's configured shared six-digit passkey. Keep the actual passkey out of tracked source files and load it from local secrets/configuration; do not log or expose it in the web app.  \
+	• A logger can retain up to six bonded devices; this bond count is separate from the number of simultaneous BLE connections supported by the firmware. Bonded devices should reconnect without re-entering the passkey.  \
+	• Normal field mode uses brief advertising bursts to conserve battery; expect a bonded device to connect within roughly 15–30 seconds under typical conditions.  \
+  New-device pairing requires explicit operator action to enable provisioning mode, either by applying the magnet, OR by a pre-authorised connection being active.  \
+	• After connection, the app displays current DBP/TOP/AMB temperatures, battery voltage, and BLE signal quality (RSSI). Show the occupancy summary when the required samples are available. Treat 30–40 m as a field range target to validate, not a guaranteed range.  \
+	• The Download action saves the logger's records locally on the phone for offline use.   \
+  Persist data in IndexedDB and provide an explicit export/backup;  \
+  Only advance a download position after the complete transfer is verified and saved.  \
 
 ### 5.2 GATT Service & Characteristic Map
 
@@ -226,14 +235,17 @@ The hourly QSPI ring uses 16,384 128-byte slots. The active RAM block is committ
 
 ### 5.3 End-to-End Security & Cloud Sync Pipeline
 
-• Firmware & Bootloader Hardening: Enable APPROTECT on the nRF52840. Build the custom Adafruit bootloader with SIGNED_FW=1 (ECDSA-P256) and gate the Nordic DFU service (0xFE59) behind an authenticated command (NRF_POWER->GPREGRET = 0xB1; NVIC_SystemReset();). Keep the OTA updater as a separate PWA from the field data app.
-• GATT Schema Updates: Add Nordic/Bluefruit Service Changed support and verify that changed characteristic discovery is reliable after firmware upgrades. The application must not diagnose missing characteristics until the client has refreshed/reconnected and Rediscovered the GATT database.
-• Zero-Trust Offline PWA (Cloudflare Access + IndexedDB):
-	• Host the single-file PWA (/docs/index.html) behind Cloudflare Access (email OTP / SSO) so unauthorized users cannot load the app or retrieve device secrets.
-	• Cache assets via a Service Worker and call navigator.storage.persist() so field operators can connect to loggers, unpack binary pages, view uPlot charts, and export CSVs (split at 1,000,000 rows for Excel compatibility) completely offline.
-• Dual-Watermark Cloud Auditing (T1 & T2):
-	• Track lastDownloadedWatermark (T2) and serverConfirmedWatermark (T1).
-	• When back online, the PWA uploads queued binary batches (POST /api/upload with X-Payload-Hash SHA-256 and UUID idempotency key) through a cloudflared tunnel. The server verifies the Cf-Access-Jwt-Assertion header, deduplicates records (INSERT OR IGNORE), and issues a signed receipt advancing T1.
+* **Firmware & Bootloader Hardening:** Enable APPROTECT on the nRF52840.  \
+Build the custom Adafruit bootloader with SIGNED_FW=1 (ECDSA-P256) and gate the Nordic DFU service (0xFE59) behind an authenticated command (NRF_POWER->GPREGRET = 0xB1;NVIC_SystemReset();).  \
+Keep the OTA updater as a separate PWA from the field data app.  \
+* **GATT Schema Updates:** Add Nordic/Bluefruit Service Changed support and verify that changed characteristic discovery is reliable after firmware upgrades. The application must not diagnose missing characteristics until the client has refreshed/reconnected and Rediscovered the GATT database.  \
+* **Zero-Trust Offline PWA** (Cloudflare Access + IndexedDB):  \
+	• Host the single-file PWA (/docs/index.html) behind Cloudflare Access (email OTP / SSO) so unauthorized users cannot load the app or retrieve device secrets.  \
+	• Cache assets via a Service Worker and call <navigator.storage.persist()> so field operators can connect to loggers, unpack binary pages, view uPlot charts, and export CSVs (split at 1,000,000 rows for Excel compatibility) completely offline.  \
+* **Dual-Watermark Cloud Auditing (T1 & T2):**  \
+	• Track lastDownloadedWatermark (T2) and serverConfirmedWatermark (T1).  \
+	• When back online, the PWA uploads queued binary batches (POST /api/upload with X-Payload-Hash SHA-256 and UUID idempotency key) through a cloudflared tunnel.  \
+  The server verifies the Cf-Access-Jwt-Assertion header, deduplicates records (INSERT OR IGNORE), and issues a signed receipt advancing T1.  \
 
 ## 6. Phased Development & Testing Roadmap
 
