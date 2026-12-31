@@ -122,8 +122,8 @@ Two 128-byte blocks pack into each 256-byte QSPI flash page (`32` blocks per 4 K
   * **Hard Power-Loss Reset:** (RESETPIN / OFF / Brown-out): RTC resets to 0. Increment session_id, set sync_epoch = 0xFFFFFFFF, reset start_idx = 0, and begin a fresh page.\
 	* **POFCON Brown-Out Guard:** Configure NRF_POWER->POFCON to trigger an interrupt just before flash-write voltage cutoff so the partial RAM page is flushed cleanly to QSPI.\
   * **Backward Timestamp & TCXO Drift:** Reconstruction (Host/PWA):
-	• When a phone/gateway connects at true time $T_{\text{sync}}$ and reads device uptime $U_{\text{mins}}$, any unanchored session (sync_epoch == 0xFFFFFFFF) is resolved backward: $\text{Session_Epoch} = T_{\text{sync}} - (U_{\text{mins}} \times 60)$.
-	• Between two consecutive sync anchors $(R_1, T_1)$ and $(R_2, T_2)$, the host applies linear crystal drift correction to align records onto exact :00 UTC minute marks.
+	• When a phone/gateway connects at true time $T_{\text{sync}}$ and reads device uptime $U_{\text{mins}}$, resolve an unanchored session (`sync_epoch == 0xFFFFFFFF`) backward using $\text{Session\_Epoch} = T_{\text{sync}} - (U_{\text{mins}} \times 60)$.
+	• Between consecutive sync anchors $(R_1, T_1)$ and $(R_2, T_2)$, the host applies linear crystal-drift correction to align records to exact :00 UTC minute marks.
 
 ### 4.4 Persisting batt_hours Across Battery Swaps & Reboots
 
@@ -151,8 +151,9 @@ Two-point host drift calibration should store monotonic device uptime/sample cou
 ### 4.6 Temperature and Time Compensation
 
 * **The nRF52840 32.768 kHz clock will drift with temperature;** TMP102 close to XIAO allows temperature compensation.
-• Prefer host-side drift reconstruction between BLE/NTP sync anchors: keep one-minute sampling monotonic on the MCU and apply drift correction only when exporting.\
-• Real-time compensation is optional and requires a calibrated, device-specific look-up or curve. Do not add it without validation against an external reference.\
+• Temperature compensation is intended for evaluation. It is not inherently more accurate on-device than on the host: accuracy depends on a calibrated oscillator-rate-versus-temperature model and a temperature trace. Apply the rate correction to elapsed-time conversion, using live TMP102 readings on-device or stored readings on the host, while retaining raw monotonic RTC/sample counts and sync anchors.\
+• A lookup table or curve must be calibrated against an independent, sufficiently accurate time/frequency reference over the intended operating range (at least -20°C to +40°C), with thermal stabilization and both heating and cooling runs. Log the TMP102 reading and clock error; account for the TMP102-to-crystal temperature difference and lag. A single logger's results establish feasibility only and must not be generalized to all units without repeat-unit validation.\
+• Two-anchor linear correction estimates only the average clock rate between anchors; anchors alone cannot resolve intra-interval diurnal temperature-driven drift. Reconstructing that variation requires integrating the calibrated temperature-derived rate correction over the interval. Use sync anchors to validate or correct accumulated offset, not as a substitute for temperature observations.\
 • A sync-anchor record may be appended to LittleFS metadata/logging storage for later analysis. It should contain monotonic uptime/sample count plus true epoch, using fixed-width little-endian\ fields and integrity protection. It must not rewrite or invalidate the hourly 128-byte ring layout.
 • A sync event sets the live snapshot/status clock-sync state and may set `ERR_CLOCK_BLE` or a separate sync marker only in a format already defined by the packed record specification.\
 • Exported CSV/Grafana timestamps remain clearly marked `unanchored` until at least one valid phone/gateway epoch anchor exists.\
