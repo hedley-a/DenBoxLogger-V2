@@ -121,9 +121,9 @@ Two 128-byte blocks pack into each 256-byte QSPI flash page (`32` blocks per 4 K
   * ** Boot Cause Inspection** (NRF_POWER->RESETREAS): Read and clear RESETREAS immediately at boot:\ ** Soft / Watchdog Reset** (DOG or SREQ): RTC and .noinit RAM survive. Calculate missed_minutes from the surviving RTC, backfill skipped slots with raw_dbp = 1023, and continue the current page.\
   * **Hard Power-Loss Reset:** (RESETPIN / OFF / Brown-out): RTC resets to 0. Increment session_id, set sync_epoch = 0xFFFFFFFF, reset start_idx = 0, and begin a fresh page.\
 	* **POFCON Brown-Out Guard:** Configure NRF_POWER->POFCON to trigger an interrupt just before flash-write voltage cutoff so the partial RAM page is flushed cleanly to QSPI.\
-  * **Backward Timestamp & TCXO Drift:** Reconstruction (Host/PWA):
-	• When a phone/gateway connects at true time $T_{\text{sync}}$ and reads device uptime $U_{\text{mins}}$, resolve an unanchored session (`sync_epoch == 0xFFFFFFFF`) backward using $\text{Session\_Epoch} = T_{\text{sync}} - (U_{\text{mins}} \times 60)$.
-	• Between consecutive sync anchors $(R_1, T_1)$ and $(R_2, T_2)$, the host applies linear crystal-drift correction to align records to exact :00 UTC minute marks.
+  * **Backward Timestamp & TCXO Drift (Host/PWA):**
+    * When a phone/gateway connects at true time $T_{\mathrm{sync}}$ and reads device uptime $U_{\mathrm{mins}}$, resolve an unanchored session (`sync_epoch == 0xFFFFFFFF`) backward using $T_{\mathrm{session}} = T_{\mathrm{sync}} - (U_{\mathrm{mins}} \times 60)$.
+    * Between consecutive sync anchors $(R_1, T_1)$ and $(R_2, T_2)$, apply linear crystal-drift correction to align records to exact :00 UTC minute marks.
 
 ### 4.4 Persisting batt_hours Across Battery Swaps & Reboots
 
