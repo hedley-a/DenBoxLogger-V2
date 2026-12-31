@@ -155,13 +155,14 @@ Two-point host drift calibration should store monotonic device uptime/sample cou
 Apply the rate correction to elapsed-time conversion, using live TMP102 readings on-device or stored readings on the host, while retaining raw monotonic RTC/sample counts and sync anchors.  \
 • A lookup table must be calibrated against an independent, accurate time/frequency reference over the intended operating range (at least -20°C to +40°C).  \
 Log the TMP102 reading and clock error; account for the TMP102-to-crystal temperature difference and lag. Single results would establish feasibility only and must not be generalized to all units without repeat-unit validation.  \
-• Two-anchor linear correction estimates only the average clock rate between anchors; anchors alone cannot resolve intra-interval diurnal temperature-driven drift. Reconstructing that variation requires integrating the calibrated temperature-derived rate correction over the interval. Use sync anchors to validate or correct accumulated offset, not as a substitute for temperature observations.  \
+• Two-anchor linear correction estimates only the average clock rate between anchors; anchors alone cannot resolve intra-interval diurnal temperature-driven drift.  \
+Reconstructing that variation requires integrating the calibrated temperature-derived rate correction over the interval. Use sync anchors to validate or correct accumulated offset, not as a substitute for temperature observations.
 * **For our application**, two-point sync-anchor correction should be sufficient:  \
  Residual midpoint timestamp error is in the order of tens of seconds, potentially about a minute over a six-month interval with seasonal temperature variation.  \
  No point in real-time temperature compensation to reduce this residual unless accuracy requirements change or measurements show larger errors.  \
 • A sync-anchor record may be appended to LittleFS metadata/logging storage for later analysis. It should contain monotonic uptime/sample count plus true epoch, using fixed-width little-endian\ fields and integrity protection. It must not rewrite or invalidate the hourly 128-byte ring layout.
 • A sync event sets the live snapshot/status clock-sync state and may set `ERR_CLOCK_BLE` or a separate sync marker only in a format already defined by the packed record specification.\
-• Exported CSV/Grafana timestamps remain clearly marked `unanchored` until at least one valid phone/gateway epoch anchor exists.  \
+• Exported CSV/Grafana timestamps remain clearly marked `unanchored` until at least one valid phone/gateway epoch anchor exists.
 
 Readout timestamp correction and minute resampling:
 1. For two consecutive sync anchors \((R_1,T_1)\) and \((R_2,T_2)\), map a sample's monotonic device time \(r\) to true time with \(T(r)=T_1+(r-R_1)\times (T_2-T_1)/(R_2-R_1)\). The device-time values and anchors must use the same units and uninterrupted reset/session segment.
@@ -180,12 +181,12 @@ Delta syncing is a field-transfer optimization, not a substitute for ring-buffer
 4. If `T1 < T2`, warn about an unconfirmed upload and may restart from `T1` to recover server-missing overlap. Never discard records merely because another operator previously downloaded them.
 5. Use block indices and ring/session boundaries for transfer progress, not wall-clock timestamps alone.
 
-Essential browser safeguards:
+* **Essential browser safeguards:**
 • Call `navigator.storage.persist()` during PWA initialization and provide a Home Screen/add-to-Homescreen path where supported.  \
 • Persist downloaded/pending records in IndexedDB and provide explicit JSON/CSV export through the browser Share/Save sheet.  \
-• Do not assume persistent-storage or cache-eviction protection where the browser does not support it.  \
+• Do not assume persistent-storage or cache-eviction protection where the browser does not support it.
 
-Server migration:
+* **Server migration:**
 • Replace static site metadata reads with authenticated `/api/sites` only in the future server phase.  \
 • Queue immutable log batches in IndexedDB and upload through `/api/upload` while online.
 • Use Cloudflare Tunnel or an equivalent private origin only as an implementation option; do not expose the origin server directly.  \
@@ -193,7 +194,7 @@ Server migration:
 • Assign a UUID idempotency key to each batch and include `X-Payload-Hash: SHA-256` for integrity verification.  \
 • Use idempotent database inserts keyed by device, session, block index, and timestamp as appropriate.
 • On successful commit, the server returns a signed receipt. The PWA then stores the receipt and advances `T1` only after the logger accepts/verifies it.  \
-• If Cloudflare authentication expires while offline, the PWA must surface re-authentication and resume only after the operator confirms upload.  \
+• If Cloudflare authentication expires while offline, the PWA must surface re-authentication and resume only after the operator confirms upload.
 
 
 ## 5. BLE Multi-Central GATT & Security Architecture
@@ -219,7 +220,7 @@ Store up to 6 BLE bonds with least-recently-used eviction (SECMODE_ENC_WITH_MITM
 	• After connection, the app displays current DBP/TOP/AMB temperatures, battery voltage, and BLE signal quality (RSSI). Show the occupancy summary when the required samples are available. Treat 30–40 m as a field range target to validate, not a guaranteed range.  \
 	• The Download action saves the logger's records locally on the phone for offline use.   \
   Persist data in IndexedDB and provide an explicit export/backup;  \
-  Only advance a download position after the complete transfer is verified and saved.  \
+  Only advance a download position after the complete transfer is verified and saved.
 
 ### 5.2 GATT Service & Characteristic Map
 
@@ -245,38 +246,38 @@ Keep the OTA updater as a separate PWA from the field data app.  \
 * **Dual-Watermark Cloud Auditing (T1 & T2):**  \
 	• Track lastDownloadedWatermark (T2) and serverConfirmedWatermark (T1).  \
 	• When back online, the PWA uploads queued binary batches (POST /api/upload with X-Payload-Hash SHA-256 and UUID idempotency key) through a cloudflared tunnel.  \
-  The server verifies the Cf-Access-Jwt-Assertion header, deduplicates records (INSERT OR IGNORE), and issues a signed receipt advancing T1.  \
+  The server verifies the Cf-Access-Jwt-Assertion header, deduplicates records (INSERT OR IGNORE), and issues a signed receipt advancing T1.
 
 ## 6. Phased Development & Testing Roadmap
 
 
 ### Phase 1: Hardware Bring-Up & Power Baseline
 
-• 1.1 Pin & Sensor Verification: Confirm D9 excitation switching ($\ge 1,\text{ms}$ settling), ratiometric ADC reads on A0/A1/A2, TMP102 I2C (0x48), and D7 active-low magnetic trigger.
-• 1.2 Deep Sleep Current Audit: Verify P25Q16H enters 0xB9 Deep Power-Down (PIN_QSPI_CS parked HIGH), D9 = LOW, and System ON idle sleep current measures $< 15,\mu\text{A}$ (target $\sim 9,\mu\text{A}$) on a Nordic PPK2.
+• 1.1 Pin & Sensor Verification: Confirm D9 excitation switching ($\ge 1,\text{ms}$ settling), ratiometric ADC reads on A0/A1/A2, TMP102 I2C (0x48), and D7 active-low magnetic trigger. \
+• 1.2 Deep Sleep Current Audit: Verify P25Q16H enters 0xB9 Deep Power-Down (PIN_QSPI_CS parked HIGH), D9 = LOW, and System ON idle sleep current measures $< 15,\mu\text{A}$ (target $\sim 9,\mu\text{A}$) on a Nordic PPK2.  \
 • 1.3 Battery Curve & Brown-Out Check: Calibrate battery_mv scaling (2000 + val * 10 mV) and verify POFCON brown-out flush before QSPI writes.
 
 ### Phase 2: Packed Storage, .noinit RAM, & Crash Recovery
 
-• 2.1 Bit-Packing Unit Tests: Verify boundary values (-20.0°C, +62.0°C, -16.0°C, +15.5°C, -12.8°C, +12.7°C, and 1023 fault sentinel) round-trip identically between C++ LogRecord_t and JavaScript/Python DataView decoders.
-• 2.2 Retained RAM & Soft Reset Test: Stage 15 minutes in .noinit RAM, trigger a watchdog reset (DOG), and confirm boot recovery backfills missed minutes with 1023 without losing earlier minutes.
-• 2.3 Hard Power-Loss Session Test: Disconnect battery mid-hour, reboot, verify session_id increments, sync_epoch = 0xFFFFFFFF, and start_idx resets to 0.
+• 2.1 Bit-Packing Unit Tests: Verify boundary values (-20.0°C, +62.0°C, -16.0°C, +15.5°C, -12.8°C, +12.7°C, and 1023 fault sentinel) round-trip identically between C++ LogRecord_t and JavaScript/Python DataView decoders.  \
+• 2.2 Retained RAM & Soft Reset Test: Stage 15 minutes in .noinit RAM, trigger a watchdog reset (DOG), and confirm boot recovery backfills missed minutes with 1023 without losing earlier minutes.  \
+• 2.3 Hard Power-Loss Session Test: Disconnect battery mid-hour, reboot, verify session_id increments, sync_epoch = 0xFFFFFFFF, and start_idx resets to 0.  \
 • 2.4 QSPI Ring Buffer & CRC16: Stress-test 4 KB sector erases (8,192 page wrap-around) and verify CRC16-CCITT rejects simulated partial writes.
 
 ### Phase 3: Occupancy Detection Algorithm (Joyce Derivatives)
 
-• 3.1 Fixed-Point Derivative Engine: Implement 5-sample sliding windows (T[0..4]) for $R_i$ and $Z_i$, packing the 5-bit confidence score (-10..+10) into occ_flags.
+• 3.1 Fixed-Point Derivative Engine: Implement 5-sample sliding windows (T[0..4]) for $R_i$ and $Z_i$, packing the 5-bit confidence score (-10..+10) into occ_flags.  \
 • 3.2 Thermal Chamber / Heater Box Validation: Run automated heater profiles (5.0 W, 3.5 W, 2.0 W) via the ESP32-S3 gateway and validate entry/exit triggers on Grafana (r-der, z-der).
 
 ### Phase 4: BLE Multi-Central Security & Gateway Sync
 
-• 4.1 Static Passkey & Multi-Bonding: Verify SECMODE_ENC_WITH_MITM blocks unauthenticated clients, stores up to 6 bonds across deep sleep with LRU eviction, and handles iOS/Android RPA MAC randomization via IRK.
-• 4.2 Provisioning & D7 Pairing: Verify D7 LOW must be held for >1 second for continuous pairing advertising, removal restores field bursts, and the least-recently-used bond is evicted when all six slots are full. If app-driven provisioning is added, use a distinct authenticated opcode and verify it does not conflict with the +5-minute session command (`0x01`).
+• 4.1 Static Passkey & Multi-Bonding: Verify SECMODE_ENC_WITH_MITM blocks unauthenticated clients, stores up to 6 bonds across deep sleep with LRU eviction, and handles iOS/Android RPA MAC randomization via IRK.  \
+• 4.2 Provisioning & D7 Pairing: Verify D7 LOW must be held for >1 second for continuous pairing advertising, removal restores field bursts, and the least-recently-used bond is evicted when all six slots are full. If app-driven provisioning is added, use a distinct authenticated opcode and verify it does not conflict with the +5-minute session command (`0x01`).  \
 • 4.3 ESP32-S3 Gateway Integration: Verify hourly wake-up sync, CRC16 validation, MQTT JSON publish (denbox/page), SNTP time-sync write-back, and 0x01 Gateway ACK pointer advance.
 
 ### Phase 5: Offline Web Bluetooth PWA (/docs/index.html)
 
-• 5.1 Single-File Offline PWA: `/docs/index.html` connects over Web Bluetooth, receives 128-byte log blocks in eight 16-byte data chunks, and reports progress/errors.
+• 5.1 Single-File Offline PWA: `/docs/index.html` connects over Web Bluetooth, receives 128-byte log blocks in eight 16-byte data chunks, and reports progress/errors.  \
 • 5.2 Unpacker & Export: Decode the 128-byte block layout, ACK each block, and export received minute records as CSV. Timestamps remain blank for unanchored blocks (`0xFFFFFFFF`).
 
 ---
@@ -288,10 +289,10 @@ Keep the OTA updater as a separate PWA from the field data app.  \
 
 ## 8. Data Transfer and Decode
 
-• Operator PWA devices or a future NB-IoT/ESP32 gateway may download records from the logger.
-• Gateways retain device identity, sync status, and transfer/ACK state so delta and overlap recovery remain possible.
-• Mobile PWAs may synchronize an offline site/logger table from the central server, designed to scale to roughly 200 logger records.
-• The server/PWA decodes binary blocks into human-readable CSV/Grafana records and calculates Joyce derivatives from the reconstructed 1-minute DBP series.
+• Operator PWA devices or a future NB-IoT/ESP32 gateway may download records from the logger.  \
+• Gateways retain device identity, sync status, and transfer/ACK state so delta and overlap recovery remain possible.  \
+• Mobile PWAs may synchronize an offline site/logger table from the central server, designed to scale to roughly 200 logger records.  \
+• The server/PWA decodes binary blocks into human-readable CSV/Grafana records and calculates Joyce derivatives from the reconstructed 1-minute DBP series.  \
 • Do not upload redundant derivatives or reconstructible timestamps unless a signed audit record explicitly requires them.
 
 ## 9. Corrected Reference Decoder Parity (`JavaScript`)
@@ -379,11 +380,12 @@ function decodeLogBlock128(buffer, phoneSyncEpoch, deviceUptimeMins) {
 }
 ```
 -27 December 
-Session handoff
+Session handoff  \
 Implemented 128-byte QSPI log storage, BLE history transfer, and PWA download/CSV support.
-Build and focused format/decoder checks passed. Firmware was flashed successfully; commit 338c97c is on main.
-The hosted PWA is now version 0.2.2. Your PC’s console reports that characteristic 0x567B is missing, so this is not a wait-for-data issue.
-The likely cause is a stale Linux Bluetooth GATT cache after the firmware update. The firmware also lacks a Service Changed indication, which would make future schema updates more reliable.
-Next time: forget/remove the logger in Linux Bluetooth Settings, reconnect from the current PWA, and hold the magnet continuously for over a second to open fast advertising. Don’t clear the logger’s bond table. If reconnecting still fails, we can add Service Changed support and rebuild.
+Build and focused format/decoder checks passed. Firmware was flashed successfully; commit 338c97c is on main.  \
+The hosted PWA is now version 0.2.2. Your PC’s console reports that characteristic 0x567B is missing, so this is not a wait-for-data issue.  \
+The likely cause is a stale Linux Bluetooth GATT cache after the firmware update. The firmware also lacks a Service Changed indication, which would make future schema updates more reliable.  \
+Next time: forget/remove the logger in Linux Bluetooth Settings, reconnect from the current PWA, and hold the magnet continuously for over a second to open fast advertising.  \ 
+Don’t clear the logger’s bond table. If reconnecting still fails, we can add Service Changed support and rebuild.
 
 The working tree was clean after publishing. Good night.
