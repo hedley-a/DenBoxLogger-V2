@@ -11,8 +11,8 @@ markdown
 ### 1.1 Core Design Objectives
 * **Occupancy & Thermal Risk Detection:** Log internal nest temperature (`DBP`)at 0.1 C temeprature and  1-minute time resolution, upper solar-gain temperature (`TOP`)and ambient temperature (`AMB`),at 0.2 C resolution 4-minute sample period, DBP data is used to compute real-time rate-of-change derivatives ($R_i$ and $Z_i$).
 * **Multi-Year Autonomy:** Achieve **> 2–4 years battery life** on 2× AAA $\text{LiFeS}_2$ cells with an average current $< 35\,\mu\text{A}$.
-* **High-Capacity Local Storage:** Store **~341 days (8,192 hours)** of records on the onboard 2 MB QSPI flash (`P25Q16H`) in a crash-resilient circular ring buffer.
-* **Remote Wireless Readout:** Support offline field downloads at **20 m range** via a **Web Bluetooth PWA** (Android Chrome / iOS Bluefy) and automated hourly telemetry via a **Gateway** ESP32-S3 (dev) or optional NB-IoT link (field).
+* **High-Capacity Local Storage:** Store a nominal **~683 days (16,384 hours; 983,040 one-minute records)** on the onboard 2 MiB QSPI flash (`P25Q16H`) in a crash-resilient circular ring buffer, based on 128-byte hourly blocks and assuming the full flash is available to the ring.
+* **Remote Wireless Readout:** Support offline field downloads over an effective **15–25 m range** via a **Web Bluetooth PWA** (Android Chrome / iOS Bluefy) and automated hourly telemetry via a **Gateway** ESP32-S3 (dev) or optional NB-IoT link (field).
 * **Wildlife Safety & Ruggedness:** IP65 waterproof under-box enclosure with internal stainless-steel probes secured via stainless clips/screws inside the den chamber.
 * **Cryptographic Security:** Enforce LE Secure Connections (6-digit static passkey + bonding), signed OTA firmware updates, Cloudflare Access Zero-Trust PWA hosting, and dual-watermark cloud sync auditing.
 
@@ -25,7 +25,7 @@ Commercial loggers fail the project's storage, thermal response time, and remote
 | **Thermosense HDT-200** | £48.13 (+£15.65 case) | 11 days, 9 hrs (16,382 pts) | Slow (encased) | Replaceable | Requires physical removal; USB-only |
 | **HOBO MX100** | £87.00 | 20 days (30,000 pts) | 6 mins (1 m/s air) | Non-replaceable CR2450 (1–2 yr) | Sealed battery; short memory; slow response |
 | **HOBO MX2305** | £182.00 | 58 days (84,650 pts) | 17 mins (internal) | 2/3 AA 3.6 V Lithium (2–5 yr) | Prohibitive cost; very slow thermal response |
-| **Custom DBL (`KiCad-DBL-V2`)** | Low BOM cost | **341 days (491,520 pts)** | **~60 seconds** | 2× AAA $\text{LiFeS}_2$ (4+ yrs) | Meets all mechanical, range, and security goals |
+| **Custom DBL (`KiCad-DBL-V2`)** | Low BOM cost | **~683 days (983,040 one-minute records)** | **~60 seconds** | 2× AAA $\text{LiFeS}_2$ (4+ yrs) | Designed to meet the project's mechanical, range, and security goals |
 
 ---
 
@@ -89,7 +89,7 @@ To separate biological occupancy from diurnal ambient change without floating-po
 
 ## 4. Binary Storage & Crash-Recovery Specification (Corrected 16-Bit / 4-Minute Superframe)
 
-All multi-byte integers are **Little-Endian**. To exceed **2 years of local storage** on the 2 MB QSPI flash (`P25Q16H`), each 1-minute sample is packed into **2 bytes (`uint16_t`)** and grouped into an **8-byte (4-minute) superframe**. Sixty 2-byte samples (`120 bytes` payload + `8-byte` header = **`128 bytes` exact**, half of a 256-byte flash page) represent **1.00 hour**, providing **16,384 hours (682.6 days / ~2 years)** of continuous logging.
+All multi-byte integers are **Little-Endian**. Each 1-minute sample is packed into **2 bytes (`uint16_t`)** and grouped into an **8-byte (4-minute) superframe**. Sixty 2-byte samples (`120 bytes` payload + `8-byte` header = **`128 bytes` exact**, half of a 256-byte flash page) represent **1.00 hour**. At 16,384 hourly ring slots, this provides a nominal **16,384 hours (983,040 one-minute records; 682.7 days, or about 1.87 years)** of continuous logging, assuming the full 2 MiB flash is available to the ring.
 
 ### 4.1 2-Byte (`uint16_t`) 4-Minute Superframe Bit-Register Map
 `DBP` is sampled every **60 seconds** (`0.1°C` resolution), while `AMB` (`ENC`) and `TOP` are sampled every **240 seconds (4 minutes)** (`0.2°C` resolution) as signed deltas relative to `DBP`:
@@ -217,7 +217,7 @@ Store up to 6 BLE bonds with least-recently-used eviction (SECMODE_ENC_WITH_MITM
 	• A logger can retain up to six bonded devices; this bond count is separate from the number of simultaneous BLE connections supported by the firmware. Bonded devices should reconnect without re-entering the passkey.  \
 	• Normal field mode uses brief advertising bursts to conserve battery; expect a bonded device to connect within roughly 15–30 seconds under typical conditions.  \
   New-device pairing requires explicit operator action to enable provisioning mode, either by applying the magnet, OR by a pre-authorised connection being active.  \
-	• After connection, the app displays current DBP/TOP/AMB temperatures, battery voltage, and BLE signal quality (RSSI). Show the occupancy summary when the required samples are available. Treat 30–40 m as a field range target to validate, not a guaranteed range.  \
+	• After connection, the app displays current DBP/TOP/AMB temperatures, battery voltage, and BLE signal quality (RSSI). Show the occupancy summary when the required samples are available. Use **15–25 m** as the effective field range.  \
 	• The Download action saves the logger's records locally on the phone for offline use.   \
   Persist data in IndexedDB and provide an explicit export/backup;  \
   Only advance a download position after the complete transfer is verified and saved.
