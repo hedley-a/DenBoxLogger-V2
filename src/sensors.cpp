@@ -109,12 +109,6 @@ static void measureNtcBurst(float &topTempC, float &dbpTempC)
                       ? (R_BIAS * vDbp) / (vExcitation - vDbp)
                       : 0;
 
-  if (sys.dumpEnabled)
-  {
-    Serial.printf("RAW ADC -> vMid: %lu | vTop: %lu (R=%lu) | vDbp: %lu (R=%lu)\n",
-                  vMid, vTop, rTop, vDbp, rDbp);
-  }
-
   topTempC = lookupTempFloat(rTop);
   dbpTempC = lookupTempFloat(rDbp);
   NRF_SAADC->ENABLE = 0;

@@ -11,19 +11,19 @@
 // ============================================================================
 // BUILD MODES
 // ============================================================================
-// #define DEBUG     // Enables register snapshots, blue adv LED, & fast intervals
+#define DEBUG // Comment out for production firmware
 
 // ============================================================================
 // FIRMWARE VERSION (Single source of truth)
 // ============================================================================
 constexpr uint8_t FW_VER_MAJOR = 0;
 constexpr uint8_t FW_VER_MINOR = 2;
-constexpr uint8_t FW_VER_PATCH = 4;
+constexpr uint8_t FW_VER_PATCH = 6;
 
 // 22.12.2026 : TMP102 subsitute for SHT41 -  
 // poll the OS ready bit in register 0x01 for conversion complete
 // Add: 3 users for BLE connection - advertise - allows connection setup share
-// Dump Pin uses D7 / P1.12
+// D7 / P1.12 controls provisioning advertising
 
 // ============================================================================
 // 1. TIMING & PROTOCOL CONSTANTS
@@ -36,14 +36,21 @@ constexpr uint8_t FW_VER_PATCH = 4;
   constexpr uint32_t AUTH_TIMEOUT_MS         = 15000UL;  // 15s auth window for mobile app
 #endif
 
+constexpr uint32_t FIELD_ADV_PERIOD_MS = 20000UL; // Repeat short field advertising every 20s
+
+#ifdef DEBUG
+constexpr uint32_t CONNECTED_INTERVAL_MS   = 1000UL;   // 1s debug console cadence
+constexpr uint32_t LOG_LOOP_INTERVAL_MS    = 500UL;
+#else
 constexpr uint32_t CONNECTED_INTERVAL_MS   = 5000UL;   // 5s live GATT notification cadence
+constexpr uint32_t LOG_LOOP_INTERVAL_MS    = FIELD_ADV_PERIOD_MS;
+#endif
 constexpr uint32_t FAST_SENSOR_INTERVAL_MS = 60000UL;  // 60s NTC burst cadence (field)
 constexpr uint32_t LOG_TIMEOUT_MS          = 180000UL; // 180s (3m) max BLE session timeout before disconnect
 constexpr uint8_t  BLE_COOLDOWN            = 1;        // Number of loops to skip after disconnect
 constexpr uint8_t  MAX_ALLOWED_CLIENTS     = 6;        // Max bonded phones allowed (LRU evicted)
 
-constexpr uint32_t DUMP_SWITCH_HOLD_MS     = 1000UL;   // Require a deliberate >1s magnet hold
-constexpr uint32_t FIELD_ADV_PERIOD_MS     = 20000UL;  // Repeat short field advertising every 20s
+constexpr uint32_t PROVISIONING_SWITCH_HOLD_MS = 1000UL; // Require a deliberate >1s magnet hold
 constexpr uint16_t ADV_INT_PROVISIONING    = 160;      // 100 ms continuous while D7 is held LOW
 constexpr uint16_t ADV_INT_FIELD_BURST     = 320;      // 200 ms interval during field burst
 constexpr uint16_t FIELD_ADV_TIMEOUT_SEC   = 1;        // Firmware-enforced field burst length
@@ -83,8 +90,8 @@ enum HistoryError : uint8_t {
 // ============================================================================
 // 2. PIN & HARDWARE DEFINITIONS (Seeed XIAO nRF52840)
 // ============================================================================
-constexpr int     DUMP_PIN       = D7; // P1.12: Reed switch / jumper for Serial & BLE dump
-constexpr uint8_t DUMP_PORT_PIN  = 12; // Raw nRF1.12 pin number for SENSE interrupt
+constexpr int     PROVISIONING_PIN      = D7; // P1.12: Active-low pairing advertisement switch
+constexpr uint8_t PROVISIONING_PORT_PIN = 12; // Raw nRF1.12 pin number for SENSE interrupt
 constexpr uint8_t TMP102_ADDR     = 0x48;
 
 constexpr int PIN_EXCITATION = D9; // Switched 3V3 bias rail for NTC voltage dividers
@@ -100,7 +107,6 @@ constexpr int PIN_HALF_BIAS  = D2; // A2 / D2: 18k/18k midpoint ratiometric refe
 enum class LoggerState : uint8_t {
   BOOT = 0, // Hardware & BLE stack initialization
   LOG,      // Ultra-low-power periodic sampling + short BLE beacon bursts
-  DUMP,     // D7 switch closed: Serial telemetry, LEDs, & continuous BLE enabled
   READ,     // Phone connected: 5s live updates & command gateway
   DWNLD,    // Streaming stored flash logs over BLE (sub-state of READ)
   SETUP,    // Receiving & saving configuration over BLE (sub-state of READ)
@@ -157,10 +163,17 @@ struct SystemFlags {
   volatile bool reqSetup     = false; // Set by CTRL_CMD_START_SETUP
   volatile bool transferDone = false; // Set when DWNLD or SETUP finishes
   volatile bool fault        = false; // Triggers transition to LoggerState::ERROR
-  volatile bool debugWoke    = false; // Set by GPIOTE_IRQHandler when D7 goes LOW
-  bool dumpEnabled           = false; // True while D7 switch is debounced LOW
-  volatile bool serialDebugEnabled = false; // USB was connected during a debug boot
+  volatile bool provisioningSwitchWoke = false; // Set by GPIOTE when D7 changes
+  volatile bool provisioningEnabled = false; // True while D7 enables pairing adverts
 };
+
+inline bool debugSerialAvailable() {
+#ifdef DEBUG
+  return static_cast<bool>(Serial);
+#else
+  return false;
+#endif
+}
 
 // BLE connection & session watchdog state
 struct BleSession {
@@ -189,7 +202,7 @@ struct RegSnapshot {
   bool     advRunning;
   bool     advStartResult;
   uint8_t  skipCycles;
-  uint32_t p1PinCnfDump;
+  uint32_t p1PinCnfProvisioning;
   uint32_t gpioteIntenset;
   uint32_t nvicIspr0;
   uint32_t fpuFpscr;
@@ -238,16 +251,18 @@ void printPendingBleDebugLog();
 // system.cpp: Pin setup, QSPI sleep, PORT SENSE wake, & debug telemetry
 void configureHardwarePins();
 void clearFpuAndPowerDomains();
-void armZeroPowerSenseWake();
-bool isDebugSwitchClosed();
-void enterDumpMode(bool onBoot);
-void handleDumpPinState();
+void setupProvisioningSwitch();
+void handleProvisioningSwitchState();
 
 void setLed(LedColor colour);
+void updateDebugIndicator();
+void printDebugStatus(const SensorPayload &p);
+#ifdef DEBUG
+void loadDebugSnapshots();
+#endif
 void registerSnapshot(int snapshotId, uint32_t timestamp);
 void saveSnapshotsToFlash();
 void printDebugReadings(uint32_t timestamp);
-void printDumpReadings(const SensorPayload &p, uint32_t sampleTimestampMs, bool didSlowSample);
 
 // log_storage.cpp: 128-byte hourly QSPI ring buffer
 bool logStorageInit();
@@ -259,6 +274,10 @@ bool logStorageBeginRead();
 bool logStorageReadBlock(uint16_t ordinal, LogBlock1Hr &block);
 void logStorageEndRead();
 bool logStorageIsHealthy();
+#ifdef DEBUG
+bool logStorageClearHistory();
+void logStoragePrintStartupDiagnostics();
+#endif
 void shutdownOnboardFlash();
 
 uint32_t getCurrentEpochSec();

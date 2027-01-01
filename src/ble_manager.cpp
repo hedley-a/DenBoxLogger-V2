@@ -43,7 +43,6 @@ static const char *loggerStateName(LoggerState state) {
   switch (state) {
   case LoggerState::BOOT: return "BOOT";
   case LoggerState::LOG: return "LOG";
-  case LoggerState::DUMP: return "DUMP";
   case LoggerState::READ: return "READ";
   case LoggerState::DWNLD: return "DWNLD";
   case LoggerState::SETUP: return "SETUP";
@@ -187,7 +186,7 @@ static void evictOldestBondIfFull() {
   snprintf(path, sizeof(path), "%s/%s", BOND_DIR, lruTable.names[0]);
   InternalFS.remove(path);
 
-  if (sys.dumpEnabled) {
+  if (debugSerialAvailable()) {
     Serial.printf("Bond table full (6/6) -> Evicted LRU bond: %s\n",
                   lruTable.names[0]);
   }
@@ -341,7 +340,7 @@ static bool verifyChallengeResponse(const uint8_t *clientResp, uint16_t len) {
 // GATED NORDIC DFU TRIGGER (REBOOTS INTO 0xFE59 BOOTLOADER)
 // ============================================================================
 static void triggerDfuReset() {
-  if (sys.dumpEnabled) {
+  if (debugSerialAvailable()) {
     Serial.println(
         "DFU Command Received -> Setting GPREGRET=0xB1 & Resetting...");
     Serial.flush();
@@ -359,58 +358,6 @@ static void triggerDfuReset() {
 
 // ============================================================================
 
-/*
-static bool pairing_passkey_cb(uint16_t conn_handle, uint8_t const passkey[6], bool match_request) {
-  (void)match_request;
-
-  // Reject unbonded pairing attempts immediately if magnet/jumper (D7 == LOW) is not active
-  if (!sys.dumpEnabled) {
-    Bluefruit.disconnect(conn_handle);
-    return false;
-  }
-
-  // In Provisioning Mode (D7 == LOW), evict oldest bond if 6 slots are full
-  evictOldestBondIfFull();
-
-  if (sys.dumpEnabled) {
-    Serial.printf("Provisioning Passkey for new phone: %.6s\n", passkey);
-  }
-  return true;
-}
-
-static void pairing_complete_cb(uint16_t conn_handle, uint8_t auth_status) {
-  if (auth_status == BLE_GAP_SEC_STATUS_SUCCESS) {
-    syncAndTouchLatestBond();
-    if (!sys.dumpEnabled) {
-      // Field Mode (D7 == HIGH): Pre-bonded phone matched IRK ->
-      // auto-authenticate!
-      ble.authenticated = true;
-      updateBlePayloadAndNotify(payload);
-    }
-  } else {
-    Bluefruit.disconnect(conn_handle);
-  }
-}
-
-static void connect_callback(uint16_t conn_handle) {
-  ble.connected = true;
-  ble.authenticated = false;
-  ble.oneMinWarnSent = false;
-  ble.connHandle = conn_handle;
-  ble.connectMs = millis();
-  ble.timeoutMs = LOG_TIMEOUT_MS;
-  BLEConnection *conn = Bluefruit.Connection(conn_handle);
-  sd_ble_gap_rssi_start(conn_handle, 2, 0);
-  // Trigger link encryption/pairing immediately (IRK resolves Phones #1..#6
-  // automatically)
-  if (conn != nullptr) {
-    conn->requestPairing();
-  }
-  generateAndPublishNonce();
-  if (loopTaskHandle != NULL)
-    xTaskNotifyGive(loopTaskHandle);
-}
-    */
 static void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
   (void)conn_handle;
   (void)reason;
@@ -446,10 +393,10 @@ static void auth_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
     }
     updateBlePayloadAndNotify(payload);
     generateAndPublishNonce();
-    if (sys.dumpEnabled)
+    if (debugSerialAvailable())
       Serial.println("BLE Challenge-Response Authenticated.");
   } else {
-    if (sys.dumpEnabled)
+    if (debugSerialAvailable())
       Serial.println("BLE Auth Failed -> Disconnecting.");
     Bluefruit.disconnect(conn_hdl);
   }
@@ -476,8 +423,7 @@ static void history_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
 }
 
 void printPendingBleDebugLog() {
-  if ((!sys.dumpEnabled && !sys.serialDebugEnabled) || !Serial ||
-      !downloadRequestLogPending) {
+  if (!debugSerialAvailable() || !downloadRequestLogPending) {
     return;
   }
 
@@ -507,7 +453,7 @@ static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
                              uint8_t *data, uint16_t len) {
   (void)chr;
   if (!ble.authenticated || len < 1) {
-    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+    if (debugSerialAvailable()) {
       Serial.printf("BLE control write ignored: authenticated=%u len=%u\n",
                     static_cast<unsigned>(ble.authenticated),
                     static_cast<unsigned>(len));
@@ -518,7 +464,7 @@ static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
   case CTRL_CMD_EXTEND_5MIN:
     ble.timeoutMs += 300000UL;
     ble.oneMinWarnSent = false;
-    if (sys.dumpEnabled)
+    if (debugSerialAvailable())
       Serial.println("BLE Session extended by +5 minutes.");
     break;
   case CTRL_CMD_DISCONNECT:
@@ -532,7 +478,7 @@ static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
       baseSyncMs = millis();
       logStorageOnTimeSync(syncedEpoch, baseSyncMs);
       lastDayIndex = baseEpochSec / 86400UL;
-      if (sys.dumpEnabled) {
+      if (debugSerialAvailable()) {
         Serial.print("Wall-clock synced to epoch: ");
         Serial.println(baseEpochSec);
       }
@@ -553,7 +499,7 @@ static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
     }
     break;
   case CTRL_CMD_START_DWNLD:
-    if (sys.dumpEnabled || sys.serialDebugEnabled) {
+    if (debugSerialAvailable()) {
       downloadRequestState = static_cast<uint8_t>(sys.state);
       downloadRequestMode = (len >= 2) ? data[1] : 0xFF;
       downloadRequestLength = static_cast<uint8_t>(len);
@@ -586,25 +532,24 @@ static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
 static bool pairing_passkey_cb(uint16_t conn_handle, uint8_t const passkey[6], bool match_request) {
   (void)match_request;
 
-  // Reject unbonded pairing attempts immediately if magnet/jumper (D7 == LOW) is not active
-  if (!sys.dumpEnabled) {
+  if (!sys.provisioningEnabled) {
     Bluefruit.disconnect(conn_handle);
     return false;
   }
 
-  // In Provisioning Mode (D7 == LOW), evict oldest bond if 6 slots are full
   evictOldestBondIfFull();
 
-  if (sys.dumpEnabled) {
-    Serial.printf("Provisioning Passkey for new phone: %.6s\n", passkey);
+  if (debugSerialAvailable()) {
+    Serial.println("BLE provisioning pairing prompt accepted.");
   }
+  (void)passkey;
   return true;
 }
 
 static void pairing_complete_cb(uint16_t conn_handle, uint8_t auth_status) {
   if (auth_status == BLE_GAP_SEC_STATUS_SUCCESS) {
     ble.bondTouched = touchBondForConnection(conn_handle);
-    if (!sys.dumpEnabled) {
+    if (!sys.provisioningEnabled) {
       ble.authenticated = true;
       updateBlePayloadAndNotify(payload);
     }
@@ -638,7 +583,7 @@ static void data_read_authorize_cb(uint16_t conn_hdl, BLECharacteristic* chr, bl
   (void)req;
 
   BLEConnection* conn = Bluefruit.Connection(conn_hdl);
-  if (!sys.dumpEnabled && conn != nullptr && conn->secured()) {
+  if (!sys.provisioningEnabled && conn != nullptr && conn->secured()) {
     ble.authenticated = true;
     if (!ble.bondTouched) {
       ble.bondTouched = touchBondForConnection(conn_hdl);
@@ -659,14 +604,14 @@ static void data_read_authorize_cb(uint16_t conn_hdl, BLECharacteristic* chr, bl
 // PUBLIC BLE API
 // ============================================================================
 void setupBLE() {
-  if (sys.dumpEnabled) {
+  if (debugSerialAvailable()) {
     Serial.println("BLE 1: config...");
     Serial.flush();
   }
   Bluefruit.autoConnLed(false);
   Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);
   Bluefruit.configAttrTableSize(1024);
-  if (sys.dumpEnabled) {
+  if (debugSerialAvailable()) {
     Serial.println("BLE 2: begin...");
     Serial.flush();
   }
@@ -686,12 +631,12 @@ void setupBLE() {
   Bluefruit.Security.setPairCompleteCallback(pairing_complete_cb);
   Bluefruit.Periph.setConnectCallback(connect_callback);
   Bluefruit.Periph.setDisconnectCallback(disconnect_callback);
-  if (sys.dumpEnabled) {
+  if (debugSerialAvailable()) {
     Serial.println("BLE 3: service...");
     Serial.flush();
   }
   loggerService.begin();
-  if (sys.dumpEnabled) {
+  if (debugSerialAvailable()) {
     Serial.println("BLE 4: dataChar...");
     Serial.flush();
   }
@@ -700,7 +645,7 @@ void setupBLE() {
   dataChar.setFixedLen(sizeof(SensorPayload));
   dataChar.setReadAuthorizeCallback(data_read_authorize_cb);
   dataChar.begin();
-  if (sys.dumpEnabled) {
+  if (debugSerialAvailable()) {
     Serial.println("BLE 5: authChar & controlChar...");
     Serial.flush();
   }
@@ -774,7 +719,7 @@ static void finishHistoryTransfer(bool failed, uint8_t errorCode = 0) {
   ble.connectMs = millis();
   ble.oneMinWarnSent = false;
   if (failed) {
-    if (sys.dumpEnabled || sys.serialDebugEnabled) {
+    if (debugSerialAvailable()) {
       Serial.printf("BLE history transfer failed: error=%u\n",
                     static_cast<unsigned>(errorCode));
     }
@@ -783,7 +728,7 @@ static void finishHistoryTransfer(bool failed, uint8_t errorCode = 0) {
       controlChar.notify(status, sizeof(status));
     }
     sys.transferFailed = true;
-  } else if (sys.dumpEnabled || sys.serialDebugEnabled) {
+  } else if (debugSerialAvailable()) {
     Serial.println("BLE history transfer completed.");
   }
   sys.transferDone = true;
@@ -798,14 +743,14 @@ void beginBleLogDownload() {
   historyAwaitingAck = false;
   historyAckPending = false;
 
-  if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+  if (debugSerialAvailable()) {
     Serial.printf("BLE download preparing: connected=%u authenticated=%u mode=%u\n",
                   static_cast<unsigned>(ble.connected),
                   static_cast<unsigned>(ble.authenticated),
                   static_cast<unsigned>(sys.downloadMode));
   }
   if (!ble.connected || !ble.authenticated) {
-    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+    if (debugSerialAvailable()) {
       Serial.printf(
                     "BLE download rejected: session not ready "
                     "(connected=%u authenticated=%u).\n",
@@ -816,7 +761,7 @@ void beginBleLogDownload() {
     return;
   }
   if (sys.downloadMode != 0) {
-    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+    if (debugSerialAvailable()) {
       Serial.printf("BLE download rejected: unsupported mode=%u.\n",
                     static_cast<unsigned>(sys.downloadMode));
     }
@@ -826,7 +771,7 @@ void beginBleLogDownload() {
   const bool flushOk = logStorageFlushPartial();
   const bool storageHealthy = logStorageIsHealthy();
   if (!flushOk || !storageHealthy) {
-    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+    if (debugSerialAvailable()) {
       Serial.printf("BLE download failed: flush=%u storageHealthy=%u\n",
                     static_cast<unsigned>(flushOk),
                     static_cast<unsigned>(storageHealthy));
@@ -836,12 +781,12 @@ void beginBleLogDownload() {
   }
 
   historyBlockCount = logStorageBlockCount();
-  if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+  if (debugSerialAvailable()) {
     Serial.printf("BLE download: %u stored blocks; opening storage read.\n",
                   static_cast<unsigned>(historyBlockCount));
   }
   if (!logStorageBeginRead()) {
-    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+    if (debugSerialAvailable()) {
       Serial.println("BLE download failed: could not open storage read.");
     }
     finishHistoryTransfer(true, HISTORY_ERR_STORAGE);
@@ -855,7 +800,7 @@ void beginBleLogDownload() {
   const bool controlNotifyEnabled = controlChar.notifyEnabled(ble.connHandle);
   const bool blockCountSent =
       controlNotifyEnabled && controlChar.notify(status, sizeof(status));
-  if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+  if (debugSerialAvailable()) {
     Serial.printf("BLE download: block-count notification enabled=%u sent=%u\n",
                   static_cast<unsigned>(controlNotifyEnabled),
                   static_cast<unsigned>(blockCountSent));
@@ -880,7 +825,7 @@ void beginBleLogDownload() {
 void processBleLogDownload() {
   if (!historyTransferActive) return;
   if (!ble.connected || !ble.authenticated) {
-    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+    if (debugSerialAvailable()) {
       Serial.printf(
           "BLE history transfer stopped: connection/authentication lost "
           "(connected=%u authenticated=%u block=%u).\n",
@@ -892,7 +837,7 @@ void processBleLogDownload() {
     return;
   }
   if ((uint32_t)(millis() - historyLastActionMs) > 20000UL) {
-    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+    if (debugSerialAvailable()) {
       Serial.printf(
           "BLE history transfer timed out: waiting for request/ACK "
           "(block=%u chunk=%u).\n",
@@ -918,7 +863,7 @@ void processBleLogDownload() {
     const bool readOk = ordinalMatches &&
                         logStorageReadBlock(historyBlockOrdinal, historyBlock);
     if (!readOk) {
-      if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+      if (debugSerialAvailable()) {
         Serial.printf(
             "BLE history block read failed: requested=%u expected=%u "
             "ordinalMatch=%u.\n",
@@ -951,7 +896,7 @@ void processBleLogDownload() {
   if (!historyChar.notifyEnabled(ble.connHandle) ||
       !historyChar.notify(chunk, sizeof(chunk))) {
     if (++historyNotifyRetries >= 8) {
-      if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+      if (debugSerialAvailable()) {
         Serial.printf(
             "BLE history notify failed after retries: block=%u chunk=%u.\n",
             static_cast<unsigned>(historyBlockOrdinal),
@@ -992,20 +937,17 @@ void manageBleAdvertisingAndSession() {
   // BRANCH A: DISCONNECTED
   // --------------------------------------------------------------------------
   if (!ble.connected) {
-#ifdef DEBUG
-    setLed(BLUE_LED);
-#endif
-    if (sys.dumpEnabled != wasProvisioningMode) {
+    if (sys.provisioningEnabled != wasProvisioningMode) {
       if (Bluefruit.Advertising.isRunning()) Bluefruit.Advertising.stop();
       fieldBurstActive = false;
-      wasProvisioningMode = sys.dumpEnabled;
-      if (!sys.dumpEnabled) {
+      wasProvisioningMode = sys.provisioningEnabled;
+      if (!sys.provisioningEnabled) {
         lastFieldBurstMs = millis() - FIELD_ADV_PERIOD_MS;
         hasFieldBurst = true;
       }
     }
 
-    if (sys.dumpEnabled) {
+    if (sys.provisioningEnabled) {
       fieldBurstActive = false;
       if (!Bluefruit.Advertising.isRunning()) {
         Bluefruit.Advertising.setInterval(ADV_INT_PROVISIONING, ADV_INT_PROVISIONING);
@@ -1048,12 +990,10 @@ void manageBleAdvertisingAndSession() {
     return;
   }
 
-  setLed(ALL_OFF);
-
   // --------------------------------------------------------------------------
   // BRANCH B: CONNECTED -> Auto-auth check (Field Mode) & Session Timeouts
   // --------------------------------------------------------------------------
-  if (!sys.dumpEnabled && !ble.authenticated) {
+  if (!sys.provisioningEnabled && !ble.authenticated) {
     BLEConnection* conn = Bluefruit.Connection(ble.connHandle);
     if (conn != nullptr && conn->secured()) {
       if (!ble.bondTouched) {
@@ -1064,7 +1004,6 @@ void manageBleAdvertisingAndSession() {
     }
   }
 
-  if (sys.dumpEnabled) return; // No timeout while magnet holds D7 == LOW
   if (historyTransferActive) {
     ble.connectMs = millis();
     ble.oneMinWarnSent = false;
@@ -1096,7 +1035,7 @@ void manageBleAdvertisingAndSession() {
 }
 
 uint32_t bleAdvertisingNextEventDelayMs() {
-  if (sys.dumpEnabled || ble.connected) {
+  if (sys.provisioningEnabled || ble.connected) {
     return 0;
   }
 

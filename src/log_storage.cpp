@@ -13,13 +13,21 @@
 static constexpr uint32_t LOG_META_MAGIC = 0x324C4244UL;
 static constexpr uint16_t LOG_META_VERSION = 1;
 static constexpr uint32_t LOG_SECTOR_BYTES = 4096;
-static constexpr uint32_t LOG_QSPI_DPM_DURATION = 3UL;
+static constexpr uint32_t LOG_QSPI_DPM_ENTRY_DELAY_US = 50UL;
 static constexpr uint8_t LOG_META_ERASE_PENDING = 0x01;
 static constexpr uint8_t LOG_META_WRITE_PENDING = 0x02;
 static constexpr uint8_t LOG_BATTERY_INDEX[7] = {7, 6, 3, 2, 1, 0, 0};
 static constexpr const char *LOG_META_PATHS[] = {
     "/log_state_a.bin", "/log_state_b.bin"};
 static const SPIFlash_Device_t logFlashDevice = P25Q16H;
+
+#ifdef DEBUG
+static uint32_t startupQspiInitResult = 0xFFFFFFFFUL;
+static uint32_t startupQspiWakeResult = 0xFFFFFFFFUL;
+static uint32_t startupQspiSleepResult = 0xFFFFFFFFUL;
+static uint8_t startupRecoveryFlags = 0;
+static bool startupDiagnosticsPrinted = false;
+#endif
 
 struct __attribute__((packed)) LogStoreMetadata {
   uint32_t magic;
@@ -41,11 +49,47 @@ struct __attribute__((packed)) LogStoreMetadata {
 
 static bool storageDebugSerial();
 
-class LogPowerDownQspiTransport final : public Adafruit_FlashTransport_QSPI {
+static void qspiSendWakeByte(uint8_t value) {
+  for (uint8_t mask = 0x80U; mask != 0; mask >>= 1) {
+    digitalWrite(PIN_QSPI_IO0, (value & mask) ? HIGH : LOW);
+    delayMicroseconds(2);
+    digitalWrite(PIN_QSPI_SCK, HIGH);
+    delayMicroseconds(2);
+    digitalWrite(PIN_QSPI_SCK, LOW);
+  }
+}
+
+static void qspiReleaseFromDeepPowerDown() {
+  pinMode(PIN_QSPI_CS, OUTPUT);
+  pinMode(PIN_QSPI_SCK, OUTPUT);
+  pinMode(PIN_QSPI_IO0, OUTPUT);
+  pinMode(PIN_QSPI_IO1, INPUT);
+  pinMode(PIN_QSPI_IO2, OUTPUT);
+  pinMode(PIN_QSPI_IO3, OUTPUT);
+  digitalWrite(PIN_QSPI_CS, HIGH);
+  digitalWrite(PIN_QSPI_SCK, LOW);
+  digitalWrite(PIN_QSPI_IO0, HIGH);
+  digitalWrite(PIN_QSPI_IO2, HIGH);
+  digitalWrite(PIN_QSPI_IO3, HIGH);
+  delayMicroseconds(2);
+
+  digitalWrite(PIN_QSPI_CS, LOW);
+  delayMicroseconds(2);
+  qspiSendWakeByte(0xAB);
+  qspiSendWakeByte(0);
+  qspiSendWakeByte(0);
+  qspiSendWakeByte(0);
+  qspiSendWakeByte(0);
+  digitalWrite(PIN_QSPI_CS, HIGH);
+  digitalWrite(PIN_QSPI_IO0, HIGH);
+  delayMicroseconds(logFlashDevice.start_up_time_us);
+}
+
+class LogQspiTransport final : public Adafruit_FlashTransport_QSPI {
 public:
   void begin() override {
     qspiActive = false;
-    flashReady = false;
+    qspiReleaseFromDeepPowerDown();
 
     const nrfx_qspi_config_t config = {
         .xip_offset = 0,
@@ -63,36 +107,34 @@ public:
                 .readoc = NRF_QSPI_READOC_READ4O,
                 .writeoc = NRF_QSPI_WRITEOC_PP4O,
                 .addrmode = NRF_QSPI_ADDRMODE_24BIT,
-                .dpmconfig = true,
+                .dpmconfig = false,
             },
         .phy_if =
             {
                 .sck_delay = 10,
-                .dpmen = true,
+                .dpmen = false,
                 .spi_mode = NRF_QSPI_MODE_0,
                 .sck_freq = NRF_QSPI_FREQ_32MDIV16,
             },
         .irq_priority = 7,
     };
-    // The stock Adafruit transport disables DPM handling during activation.
-    NRF_QSPI->DPMDUR =
-        (LOG_QSPI_DPM_DURATION << QSPI_DPMDUR_ENTER_Pos) |
-        (LOG_QSPI_DPM_DURATION << QSPI_DPMDUR_EXIT_Pos);
 
     const nrfx_err_t initResult = nrfx_qspi_init(&config, nullptr, nullptr);
-    qspiActive =
-        initResult == NRFX_SUCCESS || initResult == NRFX_ERROR_TIMEOUT;
-    if (!qspiActive) {
+#ifdef DEBUG
+    if (startupQspiInitResult == 0xFFFFFFFFUL) {
+      startupQspiInitResult = static_cast<uint32_t>(initResult);
+    }
+#endif
+    if (initResult != NRFX_SUCCESS) {
       if (storageDebugSerial()) {
         Serial.printf("Log storage: QSPI init failed (%lu).\n",
                       static_cast<unsigned long>(initResult));
       }
+      if (initResult == NRFX_ERROR_TIMEOUT) nrfx_qspi_uninit();
       return;
     }
-    if (initResult == NRFX_ERROR_TIMEOUT && storageDebugSerial()) {
-      Serial.println("Log storage: QSPI activation timed out; trying flash release.");
-    }
 
+    qspiActive = true;
     nrf_qspi_cinstr_conf_t wakeConfig = {
         .opcode = 0xAB,
         .length = NRF_QSPI_CINSTR_LEN_5B,
@@ -104,34 +146,44 @@ public:
     NRF_QSPI->CINSTRDAT0 = 0;
     const nrfx_err_t wakeResult =
         nrfx_qspi_cinstr_xfer(&wakeConfig, nullptr, nullptr);
-    flashReady = wakeResult == NRFX_SUCCESS;
-    if (storageDebugSerial() && !flashReady) {
-      Serial.printf("Log storage: QSPI wake failed (%lu).\n",
-                    static_cast<unsigned long>(wakeResult));
+#ifdef DEBUG
+    if (startupQspiWakeResult == 0xFFFFFFFFUL) {
+      startupQspiWakeResult = static_cast<uint32_t>(wakeResult);
     }
-    if (flashReady) delayMicroseconds(logFlashDevice.start_up_time_us);
+#endif
+    if (wakeResult != NRFX_SUCCESS) {
+      if (storageDebugSerial()) {
+        Serial.printf("Log storage: QSPI DPM release failed (%lu).\n",
+                      static_cast<unsigned long>(wakeResult));
+      }
+      nrfx_qspi_uninit();
+      qspiActive = false;
+      return;
+    }
+    delayMicroseconds(logFlashDevice.start_up_time_us);
   }
 
   void end() override {
     if (!qspiActive) return;
-    if (flashReady) {
-      const bool sleepSent = Adafruit_FlashTransport_QSPI::runCommand(0xB9);
-      if (storageDebugSerial() && !sleepSent) {
-        Serial.println("Log storage: QSPI deep-power-down command failed.");
-      }
-      if (sleepSent) delayMicroseconds(50);
+    const bool sleepSent = Adafruit_FlashTransport_QSPI::runCommand(0xB9);
+#ifdef DEBUG
+    if (startupQspiSleepResult == 0xFFFFFFFFUL) {
+      startupQspiSleepResult = sleepSent ? NRFX_SUCCESS : NRFX_ERROR_INTERNAL;
     }
+#endif
+    if (storageDebugSerial() && !sleepSent) {
+      Serial.println("Log storage: QSPI DPM entry command failed.");
+    }
+    if (sleepSent) delayMicroseconds(LOG_QSPI_DPM_ENTRY_DELAY_US);
     Adafruit_FlashTransport_QSPI::end();
     qspiActive = false;
-    flashReady = false;
   }
 
 private:
   bool qspiActive = false;
-  bool flashReady = false;
 };
 
-static LogPowerDownQspiTransport logTransport;
+static LogQspiTransport logTransport;
 static Adafruit_SPIFlash logFlash(&logTransport, false);
 static LogStoreMetadata metadata = {};
 static LogBlock1Hr activeBlock;
@@ -150,7 +202,7 @@ static bool storageHealthy = false;
 static bool flashReading = false;
 
 static bool storageDebugSerial() {
-  return (sys.dumpEnabled || sys.serialDebugEnabled) && Serial;
+  return debugSerialAvailable();
 }
 
 static uint32_t crc32(const uint8_t *data, size_t length) {
@@ -580,6 +632,26 @@ bool logStorageInit() {
   frameDbpRaw = 0xFFFFU;
   frameDbpTemp = NAN;
   memset(activeBlock.bytes, 0xFF, sizeof(activeBlock.bytes));
+#ifdef DEBUG
+  startupRecoveryFlags = metadata.flags;
+#endif
+  if (!openFlash()) {
+    storageHealthy = false;
+    if (storageDebugSerial()) {
+      Serial.println("Log storage init failed: QSPI probe.");
+    }
+    return false;
+  }
+  closeFlash();
+  if (!openFlash()) {
+    storageHealthy = false;
+    if (storageDebugSerial()) {
+      Serial.println("Log storage init failed: QSPI DPM wake probe.");
+    }
+    return false;
+  }
+  closeFlash();
+
   storageHealthy = recoverInterruptedOperation();
   if (storageDebugSerial()) {
     Serial.printf("Log storage init %s: blocks=%u nextSlot=%u session=%u.\n",
@@ -690,10 +762,61 @@ bool logStorageIsHealthy() {
   return storageHealthy;
 }
 
+#ifdef DEBUG
+bool logStorageClearHistory() {
+  if (!metadataReady || !storageHealthy || flashReading) {
+    if (storageDebugSerial()) {
+      Serial.printf(
+          "Log history reset rejected: metadata=%u healthy=%u reading=%u.\n",
+          static_cast<unsigned>(metadataReady),
+          static_cast<unsigned>(storageHealthy),
+          static_cast<unsigned>(flashReading));
+    }
+    return false;
+  }
+
+  LogStoreMetadata cleared = metadata;
+  cleared.nextSlot = 0;
+  cleared.blockCount = 0;
+  cleared.sessionId = static_cast<uint8_t>((metadata.sessionId + 1U) & 0x0FU);
+  cleared.flags = 0;
+  cleared.pendingSlot = 0;
+  cleared.pendingHours = 0;
+  cleared.pendingRemainderMs = 0;
+  cleared.pendingSession = 0;
+  if (!writeMetadata(cleared)) return false;
+
+  activeSampleCount = 0;
+  activeSummaryFlags = 0;
+  activeStartMs = 0;
+  activeEpoch = 0xFFFFFFFFUL;
+  previousDbpRaw = 0xFFFFU;
+  frameDbpRaw = 0xFFFFU;
+  frameDbpTemp = NAN;
+  memset(activeBlock.bytes, 0xFF, sizeof(activeBlock.bytes));
+  return true;
+}
+
+void logStoragePrintStartupDiagnostics() {
+  if (!debugSerialAvailable() || startupDiagnosticsPrinted) return;
+  startupDiagnosticsPrinted = true;
+  Serial.printf(
+      "Storage startup: healthy=%u metadata=%u blocks=%u next=%u session=%u "
+      "recovery=0x%02X qspiInit=0x%08lX qspiWake=0x%08lX qspiSleep=0x%08lX\n",
+      static_cast<unsigned>(storageHealthy),
+      static_cast<unsigned>(metadataReady),
+      static_cast<unsigned>(metadata.blockCount),
+      static_cast<unsigned>(metadata.nextSlot),
+      static_cast<unsigned>(metadata.sessionId),
+      static_cast<unsigned>(startupRecoveryFlags),
+      static_cast<unsigned long>(startupQspiInitResult),
+      static_cast<unsigned long>(startupQspiWakeResult),
+      static_cast<unsigned long>(startupQspiSleepResult));
+}
+#endif
+
 void shutdownOnboardFlash() {
   if (flashReading) logStorageEndRead();
-  logTransport.begin();
-  logTransport.end();
   pinMode(PIN_QSPI_CS, OUTPUT);
   digitalWrite(PIN_QSPI_CS, HIGH);
 }

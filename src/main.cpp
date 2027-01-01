@@ -28,6 +28,47 @@ static bool firstFastSampleDone  = false;
 static uint32_t lastLogSampleMs  = 0;
 static bool firstLogSampleDone   = false;
 
+#ifdef DEBUG
+static bool debugHistoryClearPending = false;
+static uint32_t debugHistoryClearDeadlineMs = 0;
+
+static void handleDebugSerialInput() {
+  if (debugHistoryClearPending &&
+      static_cast<int32_t>(millis() - debugHistoryClearDeadlineMs) >= 0) {
+    debugHistoryClearPending = false;
+    Serial.println("History reset cancelled (confirmation timed out).");
+  }
+
+  while (Serial.available()) {
+    const char command = static_cast<char>(Serial.read());
+    if (command == '\r' || command == '\n') continue;
+
+    if (debugHistoryClearPending) {
+      debugHistoryClearPending = false;
+      if (command == 'y' || command == 'Y') {
+        if (logStorageClearHistory()) {
+          Serial.println(
+              "History ring reset; old sectors erase as the ring reuses them.");
+        } else {
+          Serial.println("History ring reset failed; storage unchanged.");
+        }
+      } else {
+        Serial.println("History reset cancelled.");
+      }
+      continue;
+    }
+
+    if (command == 'd' || command == 'D') {
+      printDebugReadings(millis());
+    } else if (command == 'c' || command == 'C') {
+      debugHistoryClearPending = true;
+      debugHistoryClearDeadlineMs = millis() + 10000UL;
+      Serial.println("Reset test history? Send Y within 10 seconds to confirm.");
+    }
+  }
+}
+#endif
+
 // ============================================================================
 // TABLE-DRIVEN FINITE STATE MACHINE
 // ============================================================================
@@ -41,9 +82,8 @@ constexpr uint8_t stateBit(LoggerState s) {
 }
 
 constexpr StateConfig STATE_TABLE[] = {
-  /* BOOT  */ { 0,                     stateBit(LoggerState::LOG) | stateBit(LoggerState::DUMP) | stateBit(LoggerState::ERROR) },
-  /* LOG   */ { FIELD_ADV_PERIOD_MS, stateBit(LoggerState::READ) | stateBit(LoggerState::DUMP) | stateBit(LoggerState::ERROR) },
-  /* DUMP  */ { CONNECTED_INTERVAL_MS, stateBit(LoggerState::LOG) | stateBit(LoggerState::ERROR) },
+  /* BOOT  */ { 0, stateBit(LoggerState::LOG) | stateBit(LoggerState::ERROR) },
+  /* LOG   */ { LOG_LOOP_INTERVAL_MS, stateBit(LoggerState::READ) | stateBit(LoggerState::ERROR) },
   /* READ  */ { CONNECTED_INTERVAL_MS, stateBit(LoggerState::DWNLD) | stateBit(LoggerState::SETUP) | stateBit(LoggerState::LOG) | stateBit(LoggerState::ERROR) },
   /* DWNLD */ { 10,                    stateBit(LoggerState::READ) | stateBit(LoggerState::LOG) | stateBit(LoggerState::ERROR) },
   /* SETUP */ { 100,                   stateBit(LoggerState::READ) | stateBit(LoggerState::LOG) | stateBit(LoggerState::ERROR) },
@@ -57,7 +97,7 @@ bool transitionTo(LoggerState nextState) {
   // Validate transition against allowed bitmask
   uint8_t fromIdx = static_cast<uint8_t>(sys.state);
   if ((STATE_TABLE[fromIdx].allowedMask & stateBit(nextState)) == 0) {
-    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+    if (debugSerialAvailable()) {
       Serial.printf("INVALID TRANSITION: %d -> %d\n", fromIdx, static_cast<int>(nextState));
     }
     return false;
@@ -101,7 +141,7 @@ static bool runSensorCycle(uint32_t nowMs) {
   bool didFastSample = false;
   bool didSlowSample = false;
 
-  // In READ/DUMP (5s cadence), sample fast sensors every cycle; in LOG, every 60s
+  // Sample fast sensors every connected loop; in LOG, use the field cadence.
   uint32_t fastInterval = (sys.state == LoggerState::LOG) ? FAST_SENSOR_INTERVAL_MS : 0;
 
   if (!firstFastSampleDone || ((uint32_t)(nowMs - lastFastSampleMs) >= fastInterval)) {
@@ -145,13 +185,22 @@ void setup() {
   // 1. Prepare unused pins and ADC rails.
   configureHardwarePins();
 
-  // 2. Check D7 reed switch immediately; keep UART powered down if in field mode
-  if (isDebugSwitchClosed()) {
-    enterDumpMode(true); // Enables UART0, starts Serial, & sets sys.dumpEnabled = true
-  } else {
-    //NRF_UART0->ENABLE = 0; 
+#ifdef DEBUG
+  Serial.begin(115200);
+  const uint32_t serialStartMs = millis();
+  while (!Serial && (uint32_t)(millis() - serialStartMs) < 3000UL) {
+    delay(10);
   }
-  if (!logStorageInit() && sys.dumpEnabled) {
+  loadDebugSnapshots();
+  if (debugSerialAvailable()) {
+    Serial.println("DEBUG MODE ACTIVE: serial diagnostics and blue status blink enabled.");
+  }
+#endif
+
+  // D7 controls provisioning advertising only; it does not change logger state.
+  setupProvisioningSwitch();
+
+  if (!logStorageInit() && debugSerialAvailable()) {
     Serial.println("Log storage initialization failed.");
   }
   shutdownOnboardFlash();
@@ -163,15 +212,8 @@ void setup() {
   registerSnapshot(0, millis());         // ID 0: Post-BLE init baseline
   sd_power_reset_reason_clr(0xFFFFFFFF); // Clear RESETREAS via SoftDevice API
 
-  // 4. Transition to initial operating state
-  if (sys.dumpEnabled) {
-    Serial.println("SETUP DONE -> entering DUMP state");
-    Serial.flush();
-    transitionTo(LoggerState::DUMP);
-  } else {
-    armZeroPowerSenseWake(); // Arm zero-current PORT SENSE interrupt on D7
-    transitionTo(LoggerState::LOG);
-  }
+  // 4. Transition to initial operating state.
+  transitionTo(LoggerState::LOG);
 
   nextWakeMs = millis();
 }
@@ -183,9 +225,15 @@ void loop() {
   loopCounter++;
   registerSnapshot(1, millis()); // ID 1: Top of loop
 
-  // Check for D7 switch state changes (woken via PORT SENSE ISR or polled)
-  handleDumpPinState();
+  // Check for provisioning-switch state changes (woken via PORT SENSE or polled).
+  handleProvisioningSwitchState();
+#ifdef DEBUG
+  handleDebugSerialInput();
+#endif
   printPendingBleDebugLog();
+#ifdef DEBUG
+  logStoragePrintStartupDiagnostics();
+#endif
 
   uint32_t loopStartMs = millis();
   if (sys.fault) {
@@ -197,9 +245,7 @@ void loop() {
     // LOG: Low-power periodic sampling + short BLE beacon bursts
     // ------------------------------------------------------------------------
     case LoggerState::LOG: {
-      if (sys.dumpEnabled) { transitionTo(LoggerState::DUMP); break; }
       if (ble.connected) {
-        setLed(ALL_OFF);
         transitionTo(LoggerState::READ);
         break;
       }
@@ -214,37 +260,12 @@ void loop() {
     }
 
     // ------------------------------------------------------------------------
-    // DUMP: D7 switch closed -> Serial telemetry, LEDs, & continuous advertising
-    // ------------------------------------------------------------------------
-    case LoggerState::DUMP: {
-      if (!sys.dumpEnabled) { transitionTo(LoggerState::LOG); break; }
-
-      // Listen for 'd' command over USB Serial to print register snapshot ring-buffer
-      if (Serial.available()) {
-        char c = Serial.read();
-        if (c == 'd' || c == 'D') {
-          printDebugReadings(millis());
-        }
-      }
-
-      bool didSlow = runSensorCycle(loopStartMs);
-      //updateBlePayloadAndNotify(payload);
-      manageBleAdvertisingAndSession();
-
-      setLed(MAGENTA_LED);
-      printDumpReadings(payload, loopStartMs, didSlow);
-      delay(20);
-      setLed(ALL_OFF);
-      break;
-    }
-
-    // ------------------------------------------------------------------------
     // READ: Phone connected -> 5s live updates & command gateway
     // ------------------------------------------------------------------------
     case LoggerState::READ: {
       if (!ble.connected)  { transitionTo(LoggerState::LOG);   break; }
       if (sys.reqDownload) {
-        if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+        if (debugSerialAvailable()) {
           Serial.println("BLE download: transitioning READ -> DWNLD.");
         }
         transitionTo(LoggerState::DWNLD);
@@ -307,7 +328,7 @@ void loop() {
     case LoggerState::ERROR:
     case LoggerState::BOOT:
     default: {
-      if (sys.dumpEnabled) {
+      if (debugSerialAvailable()) {
         Serial.println("FATAL ERROR -> NVIC_SystemReset()");
         Serial.flush();
       }
@@ -321,6 +342,9 @@ void loop() {
       break;
     }
   }
+
+  printDebugStatus(payload);
+  updateDebugIndicator();
 
   // ==========================================================================
   // LOW-POWER TICKLESS SLEEP

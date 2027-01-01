@@ -42,7 +42,7 @@ void registerSnapshot(int snapshotId, uint32_t timestamp) {
   s.advStartResult = ble.lastAdvOk;
   s.skipCycles     = ble.skipCycles;
 
-  s.p1PinCnfDump   = NRF_P1->PIN_CNF[DUMP_PORT_PIN];
+  s.p1PinCnfProvisioning = NRF_P1->PIN_CNF[PROVISIONING_PORT_PIN];
   s.gpioteIntenset = NRF_GPIOTE->INTENSET;
   s.nvicIspr0      = NVIC->ISPR[0];
   s.fpuFpscr       = __get_FPSCR();
@@ -69,8 +69,9 @@ void saveSnapshotsToFlash() {
 #endif
 }
 
+#ifdef DEBUG
 static void loadSnapshotsFromFlash() {
-#if defined(DEBUG) && defined(SNAPSHOT_TO_FLASH)
+#ifdef SNAPSHOT_TO_FLASH
   InternalFS.begin();
   Adafruit_LittleFS_Namespace::File f = InternalFS.open("/regdump.bin", Adafruit_LittleFS_Namespace::FILE_O_READ);
   if (f) {
@@ -81,6 +82,11 @@ static void loadSnapshotsFromFlash() {
   }
 #endif
 }
+
+void loadDebugSnapshots() {
+  loadSnapshotsFromFlash();
+}
+#endif
 
 void printDebugReadings(uint32_t debugTimestampMs) {
   (void)debugTimestampMs;
@@ -99,48 +105,60 @@ void printDebugReadings(uint32_t debugTimestampMs) {
                   s.advRunning, s.advStartResult, s.skipCycles,
                   s.sdEnabled, s.sdEvtPending,
                   s.powerResetReas, s.uart0Enable,
-                  s.p1PinCnfDump, s.gpioteIntenset, s.nvicIspr0, s.fpuFpscr);
+                  s.p1PinCnfProvisioning, s.gpioteIntenset, s.nvicIspr0, s.fpuFpscr);
   }
   Serial.println("==============================\n");
 #endif
 }
 
-void printDumpReadings(const SensorPayload &p, uint32_t sampleTimestampMs, bool didSlowSample) {
-  uint32_t epochNow = getCurrentEpochSec();
-
-  Serial.print("[");
-  Serial.print(sampleTimestampMs / 1000.0f, 3);
-  Serial.print("s | Epoch:");
-  if (epochNow > 0) Serial.print(epochNow);
-  else              Serial.print("UNSYNCED");
-
-  Serial.printf("] AMB: %.2f C | TOP: %.2f C | DBP: %.2f C | R_dev: ",
-                p.tmp102Temp, p.topTemp, p.dbpTemp);
-  if (rDevValid) {
-    Serial.printf("%.4f C/min\n", p.rDev);
-  } else {
-    Serial.printf("WAIT (%u/3)\n", dbpCount);
+void updateDebugIndicator() {
+#ifdef DEBUG
+  static uint32_t lastToggleMs = 0;
+  static bool ledOn = false;
+  const uint32_t nowMs = millis();
+  if ((uint32_t)(nowMs - lastToggleMs) >= 500UL) {
+    lastToggleMs = nowMs;
+    ledOn = !ledOn;
   }
+  setLed(ledOn ? BLUE_LED : ALL_OFF);
+#endif
+}
 
-  if (didSlowSample) {
-    Serial.printf("   -> TMP102: %.1f C (%.1f..%.1f) | VBAT: %.3f V (Lvl %u / %u%%, %.3f..%.3f)\n",
-                  p.tmp102Temp, dailyStats.minTemp, dailyStats.maxTemp,
-                  p.batteryVoltage, p.batteryLevel, batteryLevelToPercent(p.batteryLevel),
-                  dailyStats.minVbat, dailyStats.maxVbat);
-  }
+void printDebugStatus(const SensorPayload &p) {
+  (void)p;
+#ifdef DEBUG
+  if (!debugSerialAvailable()) return;
 
+  static uint32_t lastStatusMs = 0;
+  const uint32_t nowMs = millis();
+  if ((uint32_t)(nowMs - lastStatusMs) < 10000UL) return;
+  lastStatusMs = nowMs;
+
+  Serial.printf(
+      "DBG %lus state=%u d7=%u provision=%u BLE=%u auth=%u adv=%u "
+      "storage=%u blocks=%u\n",
+      static_cast<unsigned long>(nowMs / 1000UL),
+      static_cast<unsigned>(sys.state),
+      static_cast<unsigned>(digitalRead(PROVISIONING_PIN) == LOW),
+      static_cast<unsigned>(sys.provisioningEnabled),
+      static_cast<unsigned>(ble.connected),
+      static_cast<unsigned>(ble.authenticated),
+      static_cast<unsigned>(ble.initialized && Bluefruit.Advertising.isRunning()),
+      static_cast<unsigned>(logStorageIsHealthy()),
+      static_cast<unsigned>(logStorageBlockCount()));
+#endif
 }
 
 // ============================================================================
-// ZERO-POWER PORT SENSE INTERRUPT & DUMP MODE MANAGEMENT
+// ZERO-POWER PORT SENSE INTERRUPT & PROVISIONING SWITCH
 // ============================================================================
 // Fires asynchronously when D7 reed switch pulls P1.12 LOW during deep sleep
 extern "C" void GPIOTE_IRQHandler(void) {
   if (NRF_GPIOTE->EVENTS_PORT) {
     NRF_GPIOTE->EVENTS_PORT = 0;
     // Disarm SENSE immediately in ISR to prevent interrupt storm while pin stays LOW
-    NRF_P1->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
-    sys.debugWoke = true;
+    NRF_P1->PIN_CNF[PROVISIONING_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
+    sys.provisioningSwitchWoke = true;
 
     if (loopTaskHandle != NULL) {
       BaseType_t xHigherPriorityTaskWoken = pdFALSE;
@@ -150,10 +168,10 @@ extern "C" void GPIOTE_IRQHandler(void) {
   }
 }
 
-static void armDumpPinSense(uint32_t senseLevel) {
-  pinMode(DUMP_PIN, INPUT_PULLUP);
-  NRF_P1->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
-  NRF_P1->PIN_CNF[DUMP_PORT_PIN] |= (senseLevel << GPIO_PIN_CNF_SENSE_Pos);
+static void armProvisioningPinSense(uint32_t senseLevel) {
+  pinMode(PROVISIONING_PIN, INPUT_PULLUP);
+  NRF_P1->PIN_CNF[PROVISIONING_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
+  NRF_P1->PIN_CNF[PROVISIONING_PORT_PIN] |= (senseLevel << GPIO_PIN_CNF_SENSE_Pos);
 
   NRF_GPIOTE->EVENTS_PORT = 0;
   NRF_GPIOTE->INTENSET = GPIOTE_INTENSET_PORT_Msk;
@@ -163,104 +181,78 @@ static void armDumpPinSense(uint32_t senseLevel) {
   NVIC_EnableIRQ(GPIOTE_IRQn);
 }
 
-// Configures P1.12 for zero-current wake when the magnet is applied.
-void armZeroPowerSenseWake() {
-  armDumpPinSense(GPIO_PIN_CNF_SENSE_Low);
+static void armProvisioningEnterSense() {
+  armProvisioningPinSense(GPIO_PIN_CNF_SENSE_Low);
 }
 
-static void armDumpReleaseSense() {
-  armDumpPinSense(GPIO_PIN_CNF_SENSE_High);
-}
-
-static void disarmZeroPowerSenseWake() {
-  NRF_GPIOTE->INTENCLR = GPIOTE_INTENCLR_PORT_Msk;
-  NRF_P1->PIN_CNF[DUMP_PORT_PIN] &= ~GPIO_PIN_CNF_SENSE_Msk;
-  NRF_GPIOTE->EVENTS_PORT = 0;
-}
-
-void enterDumpMode(bool onBoot) {
-  disarmZeroPowerSenseWake();
-  sys.dumpEnabled = true;
-  sys.debugWoke   = false;
-  ble.skipCycles  = 0;
-  ulTaskNotifyTake(pdTRUE, 0);
-
-  if (onBoot) loadSnapshotsFromFlash();
-
-  Serial.begin(115200);
-  const uint32_t serialStartMs = millis();
-  while (!Serial && (uint32_t)(millis() - serialStartMs) < 3000UL) {
-    delay(10);
-  }
-  sys.serialDebugEnabled = onBoot && static_cast<bool>(Serial);
-  if (Serial) {
-    Serial.println(onBoot
-      ? "DEBUG MODE ACTIVE (Boot): Send 'd' anytime to print register dump."
-      : "DEBUG MODE ACTIVE (PORT SENSE Wake): Send 'd' anytime to print register dump.");
-    printDebugReadings(millis());
-  }
-
-  armDumpReleaseSense();
-  if (ble.initialized) manageBleAdvertisingAndSession();
-}
-
-static void exitDumpMode() {
-  sys.dumpEnabled = false;
-  if (ble.initialized && Bluefruit.Advertising.isRunning()) {
-    Bluefruit.Advertising.stop();
-  }
-  if (!sys.serialDebugEnabled) Serial.end();
-  armZeroPowerSenseWake();
-  manageBleAdvertisingAndSession();
+static void armProvisioningReleaseSense() {
+  armProvisioningPinSense(GPIO_PIN_CNF_SENSE_High);
 }
 
 // Require a continuous active-low hold before opening provisioning mode.
-bool isDebugSwitchClosed() {
-  if (digitalRead(DUMP_PIN) != LOW) return false;
+static bool isProvisioningSwitchClosed() {
+  if (digitalRead(PROVISIONING_PIN) != LOW) return false;
 
   uint32_t holdStartMs = millis();
-  while ((uint32_t)(millis() - holdStartMs) < DUMP_SWITCH_HOLD_MS) {
-    if (digitalRead(DUMP_PIN) != LOW) return false;
+  while ((uint32_t)(millis() - holdStartMs) < PROVISIONING_SWITCH_HOLD_MS) {
+    if (digitalRead(PROVISIONING_PIN) != LOW) return false;
     delay(10);
   }
-  return digitalRead(DUMP_PIN) == LOW;
+  return digitalRead(PROVISIONING_PIN) == LOW;
 }
 
-static bool isDumpSwitchReleased() {
+static bool isProvisioningSwitchReleased() {
   for (uint8_t i = 0; i < 5; i++) {
-    if (digitalRead(DUMP_PIN) != HIGH) return false;
+    if (digitalRead(PROVISIONING_PIN) != HIGH) return false;
     if (i < 4) delay(10);
   }
   return true;
 }
 
-void handleDumpPinState() {
-  if (sys.dumpEnabled) {
-    if (sys.debugWoke || digitalRead(DUMP_PIN) == HIGH) {
-      if (isDumpSwitchReleased()) {
-        sys.debugWoke = false;
-        exitDumpMode();
+void setupProvisioningSwitch() {
+  if (isProvisioningSwitchClosed()) {
+    sys.provisioningEnabled = true;
+    armProvisioningReleaseSense();
+  } else {
+    sys.provisioningEnabled = false;
+    armProvisioningEnterSense();
+  }
+}
+
+void handleProvisioningSwitchState() {
+  if (sys.provisioningEnabled) {
+    if (sys.provisioningSwitchWoke ||
+        digitalRead(PROVISIONING_PIN) == HIGH) {
+      if (isProvisioningSwitchReleased()) {
+        sys.provisioningSwitchWoke = false;
+        sys.provisioningEnabled = false;
+        armProvisioningEnterSense();
+        manageBleAdvertisingAndSession();
       } else {
-        sys.debugWoke = false;
-        armDumpReleaseSense();
+        sys.provisioningSwitchWoke = false;
+        armProvisioningReleaseSense();
       }
     }
     return;
   }
 
-  if (digitalRead(DUMP_PIN) == LOW || sys.debugWoke) {
-    if (isDebugSwitchClosed()) {
-      enterDumpMode(false);
+  if (digitalRead(PROVISIONING_PIN) == LOW ||
+      sys.provisioningSwitchWoke) {
+    if (isProvisioningSwitchClosed()) {
+      sys.provisioningSwitchWoke = false;
+      sys.provisioningEnabled = true;
+      armProvisioningReleaseSense();
+      manageBleAdvertisingAndSession();
     } else {
       // Short pulses are ignored; re-arm wake for the next deliberate hold.
-      sys.debugWoke = false;
-      armZeroPowerSenseWake();
+      sys.provisioningSwitchWoke = false;
+      armProvisioningEnterSense();
     }
   }
 }
 
 void configureHardwarePins() {
-  pinMode(DUMP_PIN, INPUT_PULLUP);
+  pinMode(PROVISIONING_PIN, INPUT_PULLUP);
 
   pinMode(PIN_QSPI_CS, OUTPUT);
   digitalWrite(PIN_QSPI_CS, HIGH);
