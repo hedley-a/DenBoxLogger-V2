@@ -393,3 +393,5 @@ Next time: forget/remove the logger in Linux Bluetooth Settings, reconnect from 
 Don’t clear the logger’s bond table. If reconnecting still fails, we can add Service Changed support and rebuild.
 
 The working tree was clean after publishing. Good night.
+
+Understood—we’ll stop here. The latest firmware builds, and the last confirmed download succeeded with the temporary bypass. The restored low-power QSPI path still needs to be flashed and verified on hardware.

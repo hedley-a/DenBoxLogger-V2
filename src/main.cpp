@@ -198,7 +198,11 @@ void loop() {
     // ------------------------------------------------------------------------
     case LoggerState::LOG: {
       if (sys.dumpEnabled) { transitionTo(LoggerState::DUMP); break; }
-      if (ble.connected)   { transitionTo(LoggerState::READ); break; }
+      if (ble.connected) {
+        setLed(ALL_OFF);
+        transitionTo(LoggerState::READ);
+        break;
+      }
 
       runSensorCycle(loopStartMs);
       //updateBlePayloadAndNotify(payload);
@@ -322,7 +326,12 @@ void loop() {
   // LOW-POWER TICKLESS SLEEP
   // ==========================================================================
   uint32_t activeIntervalMs = STATE_TABLE[static_cast<uint8_t>(sys.state)].intervalMs;
-  nextWakeMs = loopStartMs + activeIntervalMs;
+  const uint32_t advEventDelayMs = bleAdvertisingNextEventDelayMs();
+  if (advEventDelayMs > 0 && advEventDelayMs < activeIntervalMs) {
+    nextWakeMs = millis() + advEventDelayMs;
+  } else {
+    nextWakeMs = loopStartMs + activeIntervalMs;
+  }
 
   // Clear FPU exception flags so Cortex-M4 can enter System ON deep sleep
   clearFpuAndPowerDomains();

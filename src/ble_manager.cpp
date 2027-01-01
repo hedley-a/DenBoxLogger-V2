@@ -34,6 +34,10 @@ static volatile bool downloadRequestLogPending = false;
 static volatile uint8_t downloadRequestState = 0;
 static volatile uint8_t downloadRequestMode = 0;
 static volatile uint8_t downloadRequestLength = 0;
+static uint32_t lastFieldBurstMs = 0;
+static uint32_t fieldBurstStartMs = 0;
+static bool hasFieldBurst = false;
+static bool fieldBurstActive = false;
 
 static const char *loggerStateName(LoggerState state) {
   switch (state) {
@@ -497,7 +501,6 @@ void printPendingBleDebugLog() {
 // Handles authenticated control commands from the mobile app
 static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
                              uint8_t *data, uint16_t len) {
-  (void)conn_hdl;
   (void)chr;
   if (!ble.authenticated || len < 1)
     return;
@@ -507,6 +510,9 @@ static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
     ble.oneMinWarnSent = false;
     if (sys.dumpEnabled)
       Serial.println("BLE Session extended by +5 minutes.");
+    break;
+  case CTRL_CMD_DISCONNECT:
+    Bluefruit.disconnect(conn_hdl);
     break;
   case CTRL_CMD_SYNC_TIME:
     if (len >= 5) {
@@ -933,7 +939,6 @@ void cancelBleLogDownload() {
 // ============================================================================
 void manageBleAdvertisingAndSession() {
   static bool wasProvisioningMode = false;
-  static uint32_t lastFieldBurstMs = 0;
 
   // --------------------------------------------------------------------------
   // BRANCH A: DISCONNECTED
@@ -944,13 +949,16 @@ void manageBleAdvertisingAndSession() {
 #endif
     if (sys.dumpEnabled != wasProvisioningMode) {
       if (Bluefruit.Advertising.isRunning()) Bluefruit.Advertising.stop();
+      fieldBurstActive = false;
       wasProvisioningMode = sys.dumpEnabled;
       if (!sys.dumpEnabled) {
         lastFieldBurstMs = millis() - FIELD_ADV_PERIOD_MS;
+        hasFieldBurst = true;
       }
     }
 
     if (sys.dumpEnabled) {
+      fieldBurstActive = false;
       if (!Bluefruit.Advertising.isRunning()) {
         Bluefruit.Advertising.setInterval(ADV_INT_PROVISIONING, ADV_INT_PROVISIONING);
         Bluefruit.Advertising.setFastTimeout(0);
@@ -959,20 +967,35 @@ void manageBleAdvertisingAndSession() {
       return;
     }
 
+    const uint32_t nowMs = millis();
+    if (Bluefruit.Advertising.isRunning()) {
+      if (fieldBurstActive &&
+          (uint32_t)(nowMs - fieldBurstStartMs) >=
+              FIELD_ADV_TIMEOUT_SEC * 1000UL) {
+        if (Bluefruit.Advertising.stop()) {
+          fieldBurstActive = false;
+        } else {
+          fieldBurstStartMs = nowMs;
+        }
+      }
+      return;
+    }
+    fieldBurstActive = false;
+
     if (ble.skipCycles > 0) {
       ble.skipCycles--;
       return;
     }
 
-    if (!Bluefruit.Advertising.isRunning()) {
-      uint32_t nowMs = millis();
-      if (lastFieldBurstMs == 0 ||
-          (uint32_t)(nowMs - lastFieldBurstMs) >= FIELD_ADV_PERIOD_MS) {
-        Bluefruit.Advertising.setInterval(ADV_INT_FIELD_BURST, ADV_INT_FIELD_BURST);
-        Bluefruit.Advertising.setFastTimeout(0);
-        ble.lastAdvOk = Bluefruit.Advertising.start(FIELD_ADV_TIMEOUT_SEC);
-        lastFieldBurstMs = nowMs;
-      }
+    if (!hasFieldBurst ||
+        (uint32_t)(nowMs - lastFieldBurstMs) >= FIELD_ADV_PERIOD_MS) {
+      Bluefruit.Advertising.setInterval(ADV_INT_FIELD_BURST, ADV_INT_FIELD_BURST);
+      Bluefruit.Advertising.setFastTimeout(FIELD_ADV_TIMEOUT_SEC);
+      ble.lastAdvOk = Bluefruit.Advertising.start(FIELD_ADV_TIMEOUT_SEC);
+      lastFieldBurstMs = nowMs;
+      hasFieldBurst = true;
+      fieldBurstStartMs = nowMs;
+      fieldBurstActive = ble.lastAdvOk;
     }
     return;
   }
@@ -1022,5 +1045,25 @@ void manageBleAdvertisingAndSession() {
     Bluefruit.disconnect(ble.connHandle);
     ble.skipCycles = BLE_COOLDOWN;
   }
+}
+
+uint32_t bleAdvertisingNextEventDelayMs() {
+  if (sys.dumpEnabled || ble.connected) {
+    return 0;
+  }
+
+  if (fieldBurstActive && Bluefruit.Advertising.isRunning()) {
+    const uint32_t durationMs = FIELD_ADV_TIMEOUT_SEC * 1000UL;
+    const uint32_t elapsedMs = millis() - fieldBurstStartMs;
+    return elapsedMs < durationMs ? durationMs - elapsedMs : 1UL;
+  }
+
+  if (Bluefruit.Advertising.isRunning() || !hasFieldBurst) return 0;
+
+  const uint32_t elapsedMs = millis() - lastFieldBurstMs;
+  if (elapsedMs < FIELD_ADV_PERIOD_MS) {
+    return FIELD_ADV_PERIOD_MS - elapsedMs;
+  }
+  return ble.skipCycles > 0 ? 1UL : 0UL;
 }
 

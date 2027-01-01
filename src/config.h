@@ -18,7 +18,7 @@
 // ============================================================================
 constexpr uint8_t FW_VER_MAJOR = 0;
 constexpr uint8_t FW_VER_MINOR = 2;
-constexpr uint8_t FW_VER_PATCH = 2;
+constexpr uint8_t FW_VER_PATCH = 3;
 
 // 22.12.2026 : TMP102 subsitute for SHT41 -  
 // poll the OS ready bit in register 0x01 for conversion complete
@@ -46,7 +46,7 @@ constexpr uint32_t DUMP_SWITCH_HOLD_MS     = 1000UL;   // Require a deliberate >
 constexpr uint32_t FIELD_ADV_PERIOD_MS     = 20000UL;  // Repeat short field advertising every 20s
 constexpr uint16_t ADV_INT_PROVISIONING    = 160;      // 100 ms continuous while D7 is held LOW
 constexpr uint16_t ADV_INT_FIELD_BURST     = 320;      // 200 ms interval during field burst
-constexpr uint16_t FIELD_ADV_TIMEOUT_SEC   = 1;        // Advertising stops automatically after 1s
+constexpr uint16_t FIELD_ADV_TIMEOUT_SEC   = 1;        // Firmware-enforced field burst length
 
 // Fleet Challenge-Response Authentication Constants (0x5679)
 constexpr uint8_t FLEET_SECRET_LEN = sizeof(FLEET_SECRET) - 1;
@@ -57,6 +57,7 @@ constexpr uint8_t AUTH_RESP_LEN    = 8; // Truncated 8-byte SHA-256 response
 enum CtrlCmd : uint8_t {
   CTRL_CMD_EXTEND_5MIN  = 0x01, // App -> Logger: Extend session timeout by +5 mins (1 byte)
   CTRL_STATUS_WARN_1MIN = 0x02, // Logger -> App: Warning that 1 min remains (1 byte)
+  CTRL_CMD_DISCONNECT  = 0x03, // App -> Logger: End the authenticated BLE session
   CTRL_CMD_SYNC_TIME    = 0x04, // App -> Logger: 0x04 + uint32_t Unix epoch (5 bytes)
   CTRL_CMD_START_DWNLD  = 0x05, // App -> Logger: Enter DWNLD (0x00=All, 0x01=Since Sync)
   CTRL_CMD_START_SETUP  = 0x06, // App -> Logger: Enter SETUP with config payload
@@ -226,6 +227,7 @@ uint8_t batteryLevelToPercent(uint8_t level);
 void setupBLE();
 void updateBlePayloadAndNotify(SensorPayload &p);
 void manageBleAdvertisingAndSession();
+uint32_t bleAdvertisingNextEventDelayMs();
 void notifyBleCommandDone();
 void beginBleLogDownload();
 void processBleLogDownload();

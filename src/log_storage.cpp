@@ -68,7 +68,7 @@ public:
         .phy_if =
             {
                 .sck_delay = 10,
-                .dpmen = false,
+                .dpmen = true,
                 .spi_mode = NRF_QSPI_MODE_0,
                 .sck_freq = NRF_QSPI_FREQ_32MDIV16,
             },
@@ -82,12 +82,15 @@ public:
     const nrfx_err_t initResult = nrfx_qspi_init(&config, nullptr, nullptr);
     qspiActive =
         initResult == NRFX_SUCCESS || initResult == NRFX_ERROR_TIMEOUT;
-    if (initResult != NRFX_SUCCESS) {
+    if (!qspiActive) {
       if (storageDebugSerial()) {
         Serial.printf("Log storage: QSPI init failed (%lu).\n",
                       static_cast<unsigned long>(initResult));
       }
       return;
+    }
+    if (initResult == NRFX_ERROR_TIMEOUT && storageDebugSerial()) {
+      Serial.println("Log storage: QSPI activation timed out; trying flash release.");
     }
 
     nrf_qspi_cinstr_conf_t wakeConfig = {

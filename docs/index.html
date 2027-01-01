@@ -2,7 +2,7 @@
 This is the web-based dashboard for the DBL BLE Logger. 
 It connects to the logger via Web Bluetooth, displays live sensor data, 
 and allows configuration and data export. 36-byte payload size.
-Aligned to version 0.2.1 of the firmware.
+Aligned to version 0.2.3 of the firmware.
 -->
 
 <!DOCTYPE html>
@@ -10,7 +10,7 @@ Aligned to version 0.2.1 of the firmware.
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DBL-ver.0.2.2</title>
+  <title>DBL-ver.0.2.3</title>
   <style>
     :root {
       --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8;
@@ -51,7 +51,7 @@ Aligned to version 0.2.1 of the firmware.
 <div class="container">
   <header>
     <div>
-      <h1>DBL-ver.0.2.1</h1>
+      <h1>DBL-ver.0.2.3</h1>
       <div class="status-bar">
         <span id="utcStatus">UTC Sync: Waiting...</span>
         <span id="connBadge" class="badge">Disconnected</span>
@@ -109,7 +109,7 @@ Aligned to version 0.2.1 of the firmware.
 
 <!-- Passcode-Protected Setup / Config Modal -->
 <dialog id="configDialog">
-  <h3 style="margin-top:0;">DBL-ver.0.2.0 Configuration</h3>
+  <h3 style="margin-top:0;">DBL-ver.0.2.3 Configuration</h3>
   <p style="font-size:0.85rem; color:var(--muted);">Sends <code>CTRL_CMD_START_SETUP (0x06)</code> to enter SETUP state.</p>
   <label style="display:block; font-size:0.85rem; margin-bottom:0.35rem;">Optional Custom Device Name (max 15 chars):</label>
   <input type="text" id="cfgDeviceName" maxlength="15" placeholder="e.g. Logger-Lab1" style="width:100%;" />
@@ -120,7 +120,7 @@ Aligned to version 0.2.1 of the firmware.
 </dialog>
 
 <script>
-  const DASHBOARD_VER = "0.2.2";
+  const DASHBOARD_VER = "0.2.3";
   document.title = `DBL-ver.${DASHBOARD_VER}`;
   document.querySelector("h1").textContent = `DBL-ver.${DASHBOARD_VER}`;
 
@@ -132,6 +132,7 @@ Aligned to version 0.2.1 of the firmware.
 
   const CTRL_CMD_EXTEND_5MIN  = 0x01;
   const CTRL_STATUS_WARN_1MIN = 0x02;
+  const CTRL_CMD_DISCONNECT   = 0x03;
   const CTRL_CMD_SYNC_TIME    = 0x04;
   const CTRL_CMD_START_DWNLD  = 0x05;
   const CTRL_CMD_START_SETUP  = 0x06;
@@ -748,9 +749,16 @@ Aligned to version 0.2.1 of the firmware.
 
   el("btnDisconnect").addEventListener("click", () => {
     if (bleDevice && bleDevice.gatt.connected) {
-      bleDevice.gatt.disconnect();
+      el("connBadge").textContent = "Disconnecting...";
+      el("btnDisconnect").disabled = true;
+      ctrlChar.writeValue(new Uint8Array([CTRL_CMD_DISCONNECT]))
+        .catch(err => console.warn("Logger disconnect request failed:", err))
+        .finally(() => {
+          if (bleDevice?.gatt.connected) bleDevice.gatt.disconnect();
+        });
+    } else {
+      setConnectedUI(false);
     }
-    setConnectedUI(false);
   });
 
   // Automatically watch for previously paired loggers when dashboard opens
