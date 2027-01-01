@@ -487,8 +487,12 @@ void printPendingBleDebugLog() {
   const uint8_t requestLength = downloadRequestLength;
   downloadRequestLogPending = false;
 
-  Serial.printf("BLE download request received: state=%s, mode=%u, len=%u\n",
+  Serial.printf(
+                "BLE download request received: state=%s, connected=%u "
+                "authenticated=%u mode=%u len=%u\n",
                 loggerStateName(requestState),
+                static_cast<unsigned>(ble.connected),
+                static_cast<unsigned>(ble.authenticated),
                 static_cast<unsigned>(requestMode),
                 static_cast<unsigned>(requestLength));
   if (requestState != LoggerState::READ) {
@@ -502,8 +506,14 @@ void printPendingBleDebugLog() {
 static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
                              uint8_t *data, uint16_t len) {
   (void)chr;
-  if (!ble.authenticated || len < 1)
+  if (!ble.authenticated || len < 1) {
+    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+      Serial.printf("BLE control write ignored: authenticated=%u len=%u\n",
+                    static_cast<unsigned>(ble.authenticated),
+                    static_cast<unsigned>(len));
+    }
     return;
+  }
   switch (data[0]) {
   case CTRL_CMD_EXTEND_5MIN:
     ble.timeoutMs += 300000UL;
@@ -794,16 +804,23 @@ void beginBleLogDownload() {
                   static_cast<unsigned>(ble.authenticated),
                   static_cast<unsigned>(sys.downloadMode));
   }
-  if (!ble.connected || !ble.authenticated || sys.downloadMode != 0) {
+  if (!ble.connected || !ble.authenticated) {
     if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
-      Serial.printf("BLE download rejected: connected=%u authenticated=%u mode=%u\n",
+      Serial.printf(
+                    "BLE download rejected: session not ready "
+                    "(connected=%u authenticated=%u).\n",
                     static_cast<unsigned>(ble.connected),
-                    static_cast<unsigned>(ble.authenticated),
+                    static_cast<unsigned>(ble.authenticated));
+    }
+    finishHistoryTransfer(true, HISTORY_ERR_AUTH);
+    return;
+  }
+  if (sys.downloadMode != 0) {
+    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+      Serial.printf("BLE download rejected: unsupported mode=%u.\n",
                     static_cast<unsigned>(sys.downloadMode));
     }
-    finishHistoryTransfer(true, sys.downloadMode == 0
-                                   ? HISTORY_ERR_STORAGE
-                                   : HISTORY_ERR_MODE);
+    finishHistoryTransfer(true, HISTORY_ERR_MODE);
     return;
   }
   const bool flushOk = logStorageFlushPartial();
@@ -863,10 +880,25 @@ void beginBleLogDownload() {
 void processBleLogDownload() {
   if (!historyTransferActive) return;
   if (!ble.connected || !ble.authenticated) {
+    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+      Serial.printf(
+          "BLE history transfer stopped: connection/authentication lost "
+          "(connected=%u authenticated=%u block=%u).\n",
+          static_cast<unsigned>(ble.connected),
+          static_cast<unsigned>(ble.authenticated),
+          static_cast<unsigned>(historyBlockOrdinal));
+    }
     finishHistoryTransfer(true, HISTORY_ERR_NOTIFY);
     return;
   }
   if ((uint32_t)(millis() - historyLastActionMs) > 20000UL) {
+    if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+      Serial.printf(
+          "BLE history transfer timed out: waiting for request/ACK "
+          "(block=%u chunk=%u).\n",
+          static_cast<unsigned>(historyBlockOrdinal),
+          static_cast<unsigned>(historyChunkIndex));
+    }
     finishHistoryTransfer(true, HISTORY_ERR_NOTIFY);
     return;
   }
@@ -882,8 +914,18 @@ void processBleLogDownload() {
 
   if (historyRequestPending) {
     historyRequestPending = false;
-    if (historyRequestedOrdinal != historyBlockOrdinal ||
-        !logStorageReadBlock(historyBlockOrdinal, historyBlock)) {
+    const bool ordinalMatches = historyRequestedOrdinal == historyBlockOrdinal;
+    const bool readOk = ordinalMatches &&
+                        logStorageReadBlock(historyBlockOrdinal, historyBlock);
+    if (!readOk) {
+      if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+        Serial.printf(
+            "BLE history block read failed: requested=%u expected=%u "
+            "ordinalMatch=%u.\n",
+            static_cast<unsigned>(historyRequestedOrdinal),
+            static_cast<unsigned>(historyBlockOrdinal),
+            static_cast<unsigned>(ordinalMatches));
+      }
       finishHistoryTransfer(true, HISTORY_ERR_READ);
       return;
     }
@@ -909,6 +951,12 @@ void processBleLogDownload() {
   if (!historyChar.notifyEnabled(ble.connHandle) ||
       !historyChar.notify(chunk, sizeof(chunk))) {
     if (++historyNotifyRetries >= 8) {
+      if ((sys.dumpEnabled || sys.serialDebugEnabled) && Serial) {
+        Serial.printf(
+            "BLE history notify failed after retries: block=%u chunk=%u.\n",
+            static_cast<unsigned>(historyBlockOrdinal),
+            static_cast<unsigned>(historyChunkIndex));
+      }
       finishHistoryTransfer(true, HISTORY_ERR_NOTIFY);
     }
     return;

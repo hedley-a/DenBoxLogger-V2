@@ -18,7 +18,7 @@
 // ============================================================================
 constexpr uint8_t FW_VER_MAJOR = 0;
 constexpr uint8_t FW_VER_MINOR = 2;
-constexpr uint8_t FW_VER_PATCH = 3;
+constexpr uint8_t FW_VER_PATCH = 4;
 
 // 22.12.2026 : TMP102 subsitute for SHT41 -  
 // poll the OS ready bit in register 0x01 for conversion complete
@@ -76,7 +76,8 @@ enum HistoryError : uint8_t {
   HISTORY_ERR_STORAGE = 1,
   HISTORY_ERR_MODE = 2,
   HISTORY_ERR_READ = 3,
-  HISTORY_ERR_NOTIFY = 4
+  HISTORY_ERR_NOTIFY = 4,
+  HISTORY_ERR_AUTH = 5
 };
 
 // ============================================================================

@@ -2,7 +2,7 @@
 This is the web-based dashboard for the DBL BLE Logger. 
 It connects to the logger via Web Bluetooth, displays live sensor data, 
 and allows configuration and data export. 36-byte payload size.
-Aligned to version 0.2.3 of the firmware.
+Aligned to version 0.2.4 of the firmware.
 -->
 
 <!DOCTYPE html>
@@ -10,7 +10,7 @@ Aligned to version 0.2.3 of the firmware.
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DBL-ver.0.2.3</title>
+  <title>DBL-ver.0.2.4</title>
   <style>
     :root {
       --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8;
@@ -51,7 +51,7 @@ Aligned to version 0.2.3 of the firmware.
 <div class="container">
   <header>
     <div>
-      <h1>DBL-ver.0.2.3</h1>
+      <h1>DBL-ver.0.2.4</h1>
       <div class="status-bar">
         <span id="utcStatus">UTC Sync: Waiting...</span>
         <span id="connBadge" class="badge">Disconnected</span>
@@ -109,7 +109,7 @@ Aligned to version 0.2.3 of the firmware.
 
 <!-- Passcode-Protected Setup / Config Modal -->
 <dialog id="configDialog">
-  <h3 style="margin-top:0;">DBL-ver.0.2.3 Configuration</h3>
+  <h3 style="margin-top:0;">DBL-ver.0.2.4 Configuration</h3>
   <p style="font-size:0.85rem; color:var(--muted);">Sends <code>CTRL_CMD_START_SETUP (0x06)</code> to enter SETUP state.</p>
   <label style="display:block; font-size:0.85rem; margin-bottom:0.35rem;">Optional Custom Device Name (max 15 chars):</label>
   <input type="text" id="cfgDeviceName" maxlength="15" placeholder="e.g. Logger-Lab1" style="width:100%;" />
@@ -120,7 +120,7 @@ Aligned to version 0.2.3 of the firmware.
 </dialog>
 
 <script>
-  const DASHBOARD_VER = "0.2.3";
+  const DASHBOARD_VER = "0.2.4";
   document.title = `DBL-ver.${DASHBOARD_VER}`;
   document.querySelector("h1").textContent = `DBL-ver.${DASHBOARD_VER}`;
 
@@ -576,7 +576,15 @@ Aligned to version 0.2.3 of the firmware.
       if (downloadState) downloadState.active = false;
       el("btnDownload").disabled = !bleDevice?.gatt.connected;
       const errorCode = view.byteLength > 1 ? view.getUint8(1) : 0;
-      setDownloadStatus(`Logger could not download history (error ${errorCode}).`);
+      const errorLabels = {
+        1: "flash storage or flush failure",
+        2: "unsupported download mode",
+        3: "stored block read failure",
+        4: "BLE transfer notification failure",
+        5: "connection or authentication not ready"
+      };
+      const reason = errorLabels[errorCode] || "unknown logger error";
+      setDownloadStatus(`Logger could not download history: ${reason} (error ${errorCode}).`);
     } else if (opcode === CTRL_STATUS_CMD_DONE) {
       console.log("Logger acknowledged command complete.");
     }
