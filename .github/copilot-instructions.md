@@ -395,3 +395,18 @@ Don’t clear the logger’s bond table. If reconnecting still fails, we can add
 The working tree was clean after publishing. Good night.
 
 Understood—we’ll stop here. The latest firmware builds, and the last confirmed download succeeded with the temporary bypass. The restored low-power QSPI path still needs to be flashed and verified on hardware.
+
+Saturday 2nd January. Work on improving timestamp integrity reliability and repeatability
+
+I realise that we don't have enough capacity within the four minute superframe to recover from either power loss or crash/corruption. Adding another 2 bytes gives a marginal reduction in storage duration still 546 days of ring buffer..
+
+The 4-minute / 10-byte superframe is a workable choice. Keeping 128-byte blocks gives 12 superframes—or 48 minutes of records—per block. At 16,384 ring slots, that’s about 546 days (1.50 years) under the full-flash assumption. With this choice, AMB/TOP should stay on the 4-minute cadence;
+
+I’d define the new 16-bit field as 12-bit elapsed seconds from the block start (up to 68 minutes) plus 4 reserved/status bits. Record the elapsed offset at each superframe boundary, measured from an extended LF-clock counter. The 1-second resolution is enough to represent the block’s timing, but isn’t raw 32 kHz tick precision.
+
+The plan should also:
+
+Save CRC-protected PWA epoch anchors and the corresponding session/ring/RAM sample position in LittleFS. Treat a reset as a segment boundary; discard incomplete RAM data rather than guessing its time.
+Keep the QSPI ring immutable during recovery. Reconstruct timestamps for CSV export, with provenance and A/B/U quality; leave records unanchored when continuity can’t be established.
+Add a new format identifier and keep the PWA able to decode existing blocks. The frame stride changes from 8 to 10 bytes, so old blocks can’t safely be decoded as the new format (log_format.h, index.html).
+That gives a clear format direction without repurposing the minute-3 bits. I haven’t changed the code; the CSV provenance/rating rules and exact anchor record still need to be settled before implementation. The solid red LED remains a separate issue, since the production path in the current source is intended to keep it off (main.cpp).

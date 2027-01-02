@@ -18,7 +18,7 @@ uint32_t loopCounter        = 0;
 uint8_t dbpCount      = 0;
 bool rDevValid        = false;
 uint32_t baseEpochSec = 0;
-uint32_t baseSyncMs   = 0;
+uint64_t baseSyncTicks = 0;
 uint32_t lastDayIndex = 0;
 
 static uint32_t lastSlowSampleMs = 0;
@@ -165,7 +165,7 @@ static bool runSensorCycle(uint32_t nowMs) {
 
   if (!firstLogSampleDone ||
       (uint32_t)(nowMs - lastLogSampleMs) >= FAST_SENSOR_INTERVAL_MS) {
-    if (logStorageAppend(payload, nowMs)) {
+    if (logStorageAppend(payload)) {
       lastLogSampleMs = nowMs;
       firstLogSampleDone = true;
     }
@@ -208,6 +208,12 @@ void setup() {
   // 3. Initialize I2C bus and SoftDevice BLE peripheral stack
   Wire.begin();
   setupBLE();
+  if (!initializeTimestampClock()) {
+    if (debugSerialAvailable()) {
+      Serial.println("LF-clock timestamp counter initialization failed.");
+    }
+    sys.fault = true;
+  }
 
   registerSnapshot(0, millis());         // ID 0: Post-BLE init baseline
   sd_power_reset_reason_clr(0xFFFFFFFF); // Clear RESETREAS via SoftDevice API
@@ -215,6 +221,8 @@ void setup() {
   // 4. Transition to initial operating state.
   transitionTo(LoggerState::LOG);
 
+  // Production boots must leave the onboard RGB LED off.
+  setLed(ALL_OFF);
   nextWakeMs = millis();
 }
 
@@ -225,6 +233,7 @@ void loop() {
   loopCounter++;
   registerSnapshot(1, millis()); // ID 1: Top of loop
 
+  processPendingTimeSync();
   // Check for provisioning-switch state changes (woken via PORT SENSE or polled).
   handleProvisioningSwitchState();
 #ifdef DEBUG
@@ -332,12 +341,16 @@ void loop() {
         Serial.println("FATAL ERROR -> NVIC_SystemReset()");
         Serial.flush();
       }
+#ifdef DEBUG
       for (int i = 0; i < 6; i++) {
         setLed(RED_LED);
         delay(100);
         setLed(ALL_OFF);
         delay(100);
       }
+#else
+      setLed(ALL_OFF);
+#endif
       NVIC_SystemReset();
       break;
     }

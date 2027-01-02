@@ -38,5 +38,38 @@ int main() {
 
   bytes[LOG_BLOCK_HEADER_BYTES] &= static_cast<uint8_t>(~0x80U);
   assert(!logBlockHasValidFrame(bytes));
+
+  memset(bytes, 0xFF, sizeof(bytes));
+  bytes[0] = static_cast<uint8_t>(LOG_V2_MAGIC | 0x06U);
+  logWriteU16(bytes, LOG_BLOCK_HEADER_BYTES, absolute);
+  logWriteU16(bytes, LOG_BLOCK_HEADER_BYTES + 2, minDelta);
+  logWriteU16(bytes, LOG_BLOCK_HEADER_BYTES + 4, sensorFault);
+  logWriteU16(bytes, LOG_BLOCK_HEADER_BYTES + 6,
+              logPackMinute3(0, 0x02, 63));
+  logWriteU16(bytes, LOG_BLOCK_HEADER_BYTES + 8,
+              logV2TimeWord(0, 4, true));
+  assert(logBlockFormat(bytes) == LogBlockFormat::V2);
+  assert(logBlockHasValidFrame(bytes));
+  const uint16_t timeWord =
+      logReadU16(bytes, LOG_BLOCK_HEADER_BYTES + 8);
+  assert(logV2ElapsedSeconds(timeWord) == 0);
+  assert(logV2SampleCount(timeWord) == 4);
+  assert(logV2HasPwaAnchor(timeWord));
+
+  const uint16_t finalOffset = logV2TimeWord(2879, 4, false);
+  assert(logV2ElapsedSeconds(finalOffset) == 2879);
+  assert(logV2SampleCount(finalOffset) == 4);
+  assert(!logV2HasPwaAnchor(finalOffset));
+  assert(logV2TimeWord(4096, 4, false) == 0xFFFFU);
+  assert(logV2TimeWord(1, 5, false) == 0xFFFFU);
+
+  logWriteU16(bytes, LOG_BLOCK_HEADER_BYTES + 10 + 8,
+              logV2TimeWord(240, 1, false));
+  logWriteU16(bytes, LOG_BLOCK_HEADER_BYTES + 10,
+              logPackMinute0(500, 0));
+  assert(logBlockHasValidFrame(bytes));
+  logWriteU16(bytes, LOG_BLOCK_HEADER_BYTES + 10 + 8,
+              logV2TimeWord(0, 1, false));
+  assert(!logBlockHasValidFrame(bytes));
   return 0;
 }

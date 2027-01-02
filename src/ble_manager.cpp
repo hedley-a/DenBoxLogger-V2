@@ -28,6 +28,9 @@ static uint16_t historyBlockOrdinal = 0;
 static uint16_t historyRequestedOrdinal = 0;
 static uint8_t historyChunkIndex = 0;
 static uint8_t historyNotifyRetries = 0;
+static volatile bool timeSyncPending = false;
+static volatile uint32_t pendingTimeSyncEpoch = 0;
+static volatile uint16_t pendingTimeSyncConnHandle = BLE_CONN_HANDLE_INVALID;
 static uint32_t historyLastActionMs = 0;
 static LogBlock1Hr historyBlock;
 static volatile bool downloadRequestLogPending = false;
@@ -361,6 +364,7 @@ static void triggerDfuReset() {
 static void disconnect_callback(uint16_t conn_handle, uint8_t reason) {
   (void)conn_handle;
   (void)reason;
+  setLed(ALL_OFF);
   ble.connected = false;
   ble.authenticated = false;
   ble.connHandle = BLE_CONN_HANDLE_INVALID;
@@ -473,15 +477,11 @@ static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
   case CTRL_CMD_SYNC_TIME:
     if (len >= 5) {
       uint32_t syncedEpoch;
-      memcpy(&syncedEpoch, &data[1], sizeof(uint32_t));
-      baseEpochSec = syncedEpoch;
-      baseSyncMs = millis();
-      logStorageOnTimeSync(syncedEpoch, baseSyncMs);
-      lastDayIndex = baseEpochSec / 86400UL;
-      if (debugSerialAvailable()) {
-        Serial.print("Wall-clock synced to epoch: ");
-        Serial.println(baseEpochSec);
-      }
+      memcpy(&syncedEpoch, &data[1], sizeof(syncedEpoch));
+      pendingTimeSyncEpoch = syncedEpoch;
+      pendingTimeSyncConnHandle = conn_hdl;
+      timeSyncPending = true;
+      if (loopTaskHandle != NULL) xTaskNotifyGive(loopTaskHandle);
     }
     break;
   case CTRL_CMD_DWNLD_ACK:
@@ -497,6 +497,7 @@ static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
         historyLastActionMs = millis();
       }
     }
+
     break;
   case CTRL_CMD_START_DWNLD:
     if (debugSerialAvailable()) {
@@ -524,6 +525,34 @@ static void control_write_cb(uint16_t conn_hdl, BLECharacteristic *chr,
     break;
   default:
     break;
+  }
+}
+
+void processPendingTimeSync() {
+  if (!timeSyncPending) return;
+
+  const uint32_t syncedEpoch = pendingTimeSyncEpoch;
+  const uint16_t connHandle = pendingTimeSyncConnHandle;
+  timeSyncPending = false;
+
+  const uint64_t syncTicks = loggerMonotonicTicks();
+  const bool anchorSaved = logStorageOnTimeSync(syncedEpoch, syncTicks);
+  if (anchorSaved) {
+    baseEpochSec = syncedEpoch;
+    baseSyncTicks = syncTicks;
+    lastDayIndex = baseEpochSec / 86400UL;
+    if (debugSerialAvailable()) {
+      Serial.print("Wall-clock anchor persisted at epoch: ");
+      Serial.println(baseEpochSec);
+    }
+  } else if (debugSerialAvailable()) {
+    Serial.println("Wall-clock sync rejected: could not persist anchor.");
+  }
+
+  const uint8_t status = anchorSaved
+      ? CTRL_STATUS_TIME_SYNCED : CTRL_STATUS_TIME_SYNC_ERROR;
+  if (controlChar.notifyEnabled(connHandle)) {
+    controlChar.notify(&status, sizeof(status));
   }
 }
 // ============================================================================

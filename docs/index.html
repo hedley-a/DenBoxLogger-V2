@@ -2,7 +2,7 @@
 This is the web-based dashboard for the DBL BLE Logger. 
 It connects to the logger via Web Bluetooth, displays live sensor data, 
 and allows configuration and data export. 36-byte payload size.
-Aligned to version 0.2.6 of the firmware.
+Aligned to version 0.3.0 of the firmware.
 -->
 
 <!DOCTYPE html>
@@ -10,7 +10,7 @@ Aligned to version 0.2.6 of the firmware.
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DBL-ver.0.2.6</title>
+  <title>DBL-ver.0.3.0</title>
   <style>
     :root {
       --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8;
@@ -51,7 +51,7 @@ Aligned to version 0.2.6 of the firmware.
 <div class="container">
   <header>
     <div>
-      <h1>DBL-ver.0.2.6</h1>
+      <h1>DBL-ver.0.3.0</h1>
       <div class="status-bar">
         <span id="utcStatus">UTC Sync: Waiting...</span>
         <span id="connBadge" class="badge">Disconnected</span>
@@ -109,7 +109,7 @@ Aligned to version 0.2.6 of the firmware.
 
 <!-- Passcode-Protected Setup / Config Modal -->
 <dialog id="configDialog">
-  <h3 style="margin-top:0;">DBL-ver.0.2.6 Configuration</h3>
+  <h3 style="margin-top:0;">DBL-ver.0.3.0 Configuration</h3>
   <p style="font-size:0.85rem; color:var(--muted);">Sends <code>CTRL_CMD_START_SETUP (0x06)</code> to enter SETUP state.</p>
   <label style="display:block; font-size:0.85rem; margin-bottom:0.35rem;">Optional Custom Device Name (max 15 chars):</label>
   <input type="text" id="cfgDeviceName" maxlength="15" placeholder="e.g. Logger-Lab1" style="width:100%;" />
@@ -120,7 +120,7 @@ Aligned to version 0.2.6 of the firmware.
 </dialog>
 
 <script>
-  const DASHBOARD_VER = "0.2.6";
+  const DASHBOARD_VER = "0.3.0";
   document.title = `DBL-ver.${DASHBOARD_VER}`;
   document.querySelector("h1").textContent = `DBL-ver.${DASHBOARD_VER}`;
 
@@ -140,6 +140,8 @@ Aligned to version 0.2.6 of the firmware.
   const CTRL_CMD_DWNLD_ACK    = 0x09;
   const CTRL_STATUS_DWNLD_COUNT = 0x0A;
   const CTRL_STATUS_DWNLD_ERROR = 0x0B;
+  const CTRL_STATUS_TIME_SYNCED = 0x0C;
+  const CTRL_STATUS_TIME_SYNC_ERROR = 0x0D;
   const HISTORY_CMD_READ_BLOCK = 0x01;
   const HISTORY_CHUNK_BYTES = 16;
   const HISTORY_CHUNK_COUNT = 8;
@@ -153,6 +155,7 @@ Aligned to version 0.2.6 of the firmware.
   let autoScanAbort = null;
   let isConnecting = false;
   let downloadState = null;
+  let timeSyncResponse = null;
 
   const el = (id) => document.getElementById(id);
 
@@ -357,7 +360,9 @@ Aligned to version 0.2.6 of the firmware.
 
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const magicBatt = view.getUint8(0);
-    if ((magicBatt & 0xF8) !== 0xA0) throw new Error("Invalid block magic");
+    const magic = magicBatt & 0xF8;
+    const format = magic === 0xA0 ? 1 : (magic === 0xA8 ? 2 : 0);
+    if (!format) throw new Error("Invalid block magic");
 
     const batteryLevel = magicBatt & 0x07;
     const batteryPercent = LOG_BATT_PCT_MAP[batteryLevel] ?? 0;
@@ -365,9 +370,13 @@ Aligned to version 0.2.6 of the firmware.
     const battHours = view.getUint16(2, true);
     const blockEpoch = view.getUint32(4, true);
     const records = [];
+    const frames = [];
+    const sessionId = sysSummary >> 4;
 
-    for (let sf = 0; sf < 15; sf++) {
-      const offset = 8 + sf * 8;
+    const frameCountMax = format === 1 ? 15 : 12;
+    const frameStride = format === 1 ? 8 : 10;
+    for (let sf = 0; sf < frameCountMax; sf++) {
+      const offset = 8 + sf * frameStride;
       const words = [
         view.getUint16(offset, true),
         view.getUint16(offset + 2, true),
@@ -376,7 +385,33 @@ Aligned to version 0.2.6 of the firmware.
       ];
       if (words[0] === 0xFFFF) break;
       if ((words[0] & 0x0080) === 0) throw new Error(`Superframe ${sf} SYNC bit missing`);
-      for (let minute = 1; minute < 4; minute++) {
+
+      let sampleCount = 4;
+      let elapsedSeconds = sf * 240;
+      let pwaAnchor = false;
+      if (format === 2) {
+        const timeWord = view.getUint16(offset + 8, true);
+        if (timeWord === 0xFFFF) {
+          throw new Error(`Superframe ${sf} has no time/count word`);
+        }
+        elapsedSeconds = timeWord & 0x0FFF;
+        sampleCount = (timeWord >>> 13) & 0x07;
+        pwaAnchor = (timeWord & 0x1000) !== 0;
+        if (sampleCount < 1 || sampleCount > 4) {
+          throw new Error(`Superframe ${sf} has invalid sample count`);
+        }
+        if (frames.length && frames[frames.length - 1].sampleCount !== 4) {
+          throw new Error(`Superframe ${sf} follows a partial superframe`);
+        }
+        if (sf > 0 && pwaAnchor) {
+          throw new Error(`Superframe ${sf} has an invalid anchor flag`);
+        }
+        if (frames.length && elapsedSeconds <= frames[frames.length - 1].elapsedSeconds) {
+          throw new Error(`Superframe ${sf} elapsed time is not increasing`);
+        }
+      }
+
+      for (let minute = 1; minute < sampleCount; minute++) {
         if (words[minute] !== 0xFFFF && (words[minute] & 0x0080) !== 0) {
           throw new Error(`Superframe ${sf} minute ${minute} SYNC bit invalid`);
         }
@@ -385,7 +420,7 @@ Aligned to version 0.2.6 of the firmware.
       const rawDbp0 = (((words[0] >> 8) & 0x07) << 7) | (words[0] & 0x7F);
       const occupancy = signExtend((words[0] >> 11) & 0x1F, 5);
       const dbp = [rawDbp0 === 1023 ? null : Number((rawDbp0 * 0.1 - 40).toFixed(1))];
-      for (let minute = 1; minute < 4; minute++) {
+      for (let minute = 1; minute < sampleCount; minute++) {
         const word = words[minute];
         if (word === 0xFFFF || dbp[minute - 1] === null) {
           dbp.push(null);
@@ -403,27 +438,288 @@ Aligned to version 0.2.6 of the firmware.
         ? null : Number((dbp[0] + topRaw * 0.2).toFixed(1));
       const frameWord = words[3];
       const frameCount = frameWord === 0xFFFF ? sf : ((frameWord >> 12) & 0x0F);
-      if (frameCount > 14) throw new Error(`Invalid frame counter ${frameCount}`);
+      if (frameCount >= frameCountMax) throw new Error(`Invalid frame counter ${frameCount}`);
+      if (format === 2 && frameWord !== 0xFFFF && frameCount !== sf) {
+        throw new Error(`Superframe ${sf} frame counter mismatch`);
+      }
       const sysFlags = frameWord === 0xFFFF ? (sysSummary & 0x0F) : ((frameWord >> 8) & 0x0F);
 
-      for (let minute = 0; minute < 4; minute++) {
-        if (minute > 0 && words[minute] === 0xFFFF) continue;
-        const timestamp = blockEpoch === 0xFFFFFFFF
-          ? null : new Date((blockEpoch + (frameCount * 4 + minute) * 60) * 1000);
-        records.push({
-          timestamp,
-          dbp: dbp[minute],
+      if (format === 2) {
+        frames.push({
+          words,
+          sampleCount,
+          elapsedSeconds,
+          pwaAnchor,
+          occupancy,
+          dbp,
           amb,
           top,
-          occupancy,
           sysFlags,
-          batteryPercent,
-          battHours,
-          sysSummary
+          frameCount
         });
+      } else {
+        for (let minute = 0; minute < sampleCount; minute++) {
+          if (minute > 0 && words[minute] === 0xFFFF) continue;
+          const relativeSeconds = frameCount * 240 + minute * 60;
+          const timestamp = blockEpoch === 0xFFFFFFFF
+            ? null : new Date((blockEpoch + relativeSeconds) * 1000);
+          records.push({
+            timestamp,
+            relativeSeconds,
+            minuteInFrame: minute,
+            frameSampleCount: sampleCount,
+            dbp: dbp[minute],
+            amb,
+            top,
+            occupancy,
+            sysFlags,
+            batteryPercent,
+            battHours,
+            sysSummary,
+            sessionId,
+            blockFormat: format,
+            pwaAnchor: false
+          });
+        }
       }
     }
-    return records;
+
+    if (format === 2) {
+      for (let sf = 0; sf < frames.length; sf++) {
+        const frame = frames[sf];
+        if (sf + 1 < frames.length) {
+          const frameSpan =
+            frames[sf + 1].elapsedSeconds - frame.elapsedSeconds;
+          if (frameSpan < 180 || frameSpan > 300) {
+            throw new Error(`Superframe ${sf} has a discontinuous time offset`);
+          }
+        }
+        for (let minute = 0; minute < frame.sampleCount; minute++) {
+          const relativeSeconds = frame.elapsedSeconds + minute * 60;
+          const timestamp = blockEpoch === 0xFFFFFFFF
+            ? null : new Date((blockEpoch + relativeSeconds) * 1000);
+          records.push({
+            timestamp,
+            relativeSeconds,
+            minuteInFrame: minute,
+            frameSampleCount: frame.sampleCount,
+            dbp: frame.dbp[minute],
+            amb: frame.amb,
+            top: frame.top,
+            occupancy: frame.occupancy,
+            sysFlags: frame.sysFlags,
+            batteryPercent,
+            battHours,
+            sysSummary,
+            sessionId,
+            blockFormat: format,
+            pwaAnchor: sf === 0 && frame.pwaAnchor
+          });
+        }
+      }
+    }
+
+    return {
+      format,
+      sessionId,
+      blockEpoch,
+      pwaAnchor: format === 2 && frames[0]?.pwaAnchor === true,
+      frames: frames.length,
+      records
+    };
+  }
+
+  function prepareHistoryTimeline(rawBlocks) {
+    const blocks = [];
+    let segmentId = 0;
+    let previous = null;
+
+    for (let ordinal = 0; ordinal < rawBlocks.length; ordinal++) {
+      let decoded;
+      try {
+        decoded = decodeLogBlock128(rawBlocks[ordinal]);
+      } catch (err) {
+        blocks.push(null);
+        previous = null;
+        segmentId++;
+        continue;
+      }
+      if (!decoded.records.length) {
+        blocks.push(null);
+        previous = null;
+        segmentId++;
+        continue;
+      }
+
+      const lastRelativeSeconds =
+        decoded.records[decoded.records.length - 1].relativeSeconds;
+      const block = {
+        ordinal,
+        format: decoded.format,
+        sessionId: decoded.sessionId,
+        blockEpoch: decoded.blockEpoch,
+        pwaAnchor: decoded.pwaAnchor,
+        sampleCount: decoded.records.length,
+        expectedSampleCount: decoded.format === 1 ? 60 : 48,
+        durationSeconds: lastRelativeSeconds + 60,
+        startSeconds: 0,
+        segmentId
+      };
+
+      let split = !previous || previous.sessionId !== block.sessionId;
+      let secondsToStart = previous?.durationSeconds ?? 0;
+      if (previous && !split &&
+          previous.blockEpoch !== 0xFFFFFFFF &&
+          block.blockEpoch !== 0xFFFFFFFF) {
+        const anchoredDelta = block.blockEpoch - previous.blockEpoch;
+        if (anchoredDelta <= 0 ||
+            Math.abs(anchoredDelta - previous.durationSeconds) > 90) {
+          split = true;
+        } else {
+          secondsToStart = anchoredDelta;
+        }
+      } else if (previous && !split &&
+                 previous.blockEpoch === 0xFFFFFFFF &&
+                 block.blockEpoch === 0xFFFFFFFF &&
+                 previous.sampleCount < previous.expectedSampleCount) {
+        split = true;
+      }
+
+      if (split) {
+        segmentId++;
+        block.segmentId = segmentId;
+        block.startSeconds = 0;
+      } else {
+        block.startSeconds = previous.startSeconds + secondsToStart;
+      }
+      blocks.push(block);
+      previous = block;
+    }
+
+    const pointsBySegment = new Map();
+    for (const block of blocks) {
+      if (!block || block.blockEpoch === 0xFFFFFFFF) continue;
+      const point = {
+        x: block.startSeconds,
+        epoch: block.blockEpoch,
+        strong: block.pwaAnchor
+      };
+      const points = pointsBySegment.get(block.segmentId) || [];
+      points.push(point);
+      pointsBySegment.set(block.segmentId, points);
+    }
+    return { blocks, pointsBySegment };
+  }
+
+  function timestampForRecord(record, block, points, strongPoints) {
+    const x = block.startSeconds + record.relativeSeconds;
+    let left = null;
+    let right = null;
+    for (const point of strongPoints) {
+      if (point.x <= x) left = point;
+      if (point.x >= x) {
+        right = point;
+        break;
+      }
+    }
+    if (left && right && left !== right && right.x > left.x &&
+        right.epoch > left.epoch) {
+      const ratio = (x - left.x) / (right.x - left.x);
+      record.timestamp = new Date(
+        Math.round((left.epoch + ratio * (right.epoch - left.epoch)) * 1000)
+      );
+      record.timestampSource = "PWA_DRIFT_CORRECTED";
+      record.timestampAccuracy = "A";
+      return;
+    }
+
+    if (block.blockEpoch !== 0xFFFFFFFF) {
+      record.timestamp = new Date(
+        (block.blockEpoch + record.relativeSeconds) * 1000
+      );
+      record.timestampSource = block.pwaAnchor
+        ? "PWA_SYNC" : (block.format === 1 ? "LOGGER_HEADER" : "PWA_CLOCK");
+      record.timestampAccuracy = "B";
+      return;
+    }
+
+    const referencePoints = strongPoints.length
+      ? strongPoints : points;
+    if (!referencePoints.length) {
+      record.timestamp = null;
+      record.timestampSource = "UNSYNCED";
+      record.timestampAccuracy = "U";
+      return;
+    }
+
+    let nearest = referencePoints[0];
+    for (const point of referencePoints) {
+      if (Math.abs(point.x - x) < Math.abs(nearest.x - x)) nearest = point;
+    }
+    let slope = 1;
+    const nearestIndex = referencePoints.indexOf(nearest);
+    let slopePair = null;
+    if (referencePoints.length > 1) {
+      if (nearestIndex === 0) {
+        slopePair = [referencePoints[0], referencePoints[1]];
+      } else if (nearestIndex === referencePoints.length - 1) {
+        slopePair = [
+          referencePoints[nearestIndex - 1],
+          referencePoints[nearestIndex]
+        ];
+      } else {
+        const before = referencePoints[nearestIndex - 1];
+        const after = referencePoints[nearestIndex + 1];
+        slopePair = Math.abs(before.x - x) <= Math.abs(after.x - x)
+          ? [before, nearest] : [nearest, after];
+      }
+    }
+    if (slopePair && slopePair[1].x > slopePair[0].x &&
+        slopePair[1].epoch > slopePair[0].epoch) {
+      slope = (slopePair[1].epoch - slopePair[0].epoch) /
+        (slopePair[1].x - slopePair[0].x);
+    }
+
+    record.timestamp = new Date(
+      Math.round((nearest.epoch + (x - nearest.x) * slope) * 1000)
+    );
+    record.timestampSource = strongPoints.length
+      ? "PWA_BACKFILL" : "LOGGER_BACKFILL";
+    record.timestampAccuracy = "B";
+  }
+
+  async function createCsvAfterDownload(state) {
+    const timeline = prepareHistoryTimeline(state.rawBlocks);
+    const decodedBlocks = timeline.blocks;
+    const pointsBySegment = timeline.pointsBySegment;
+    state.csvParts = [];
+    state.csvRows = [];
+    state.recordCount = 0;
+
+    for (let ordinal = 0; ordinal < state.rawBlocks.length; ordinal++) {
+      const block = decodedBlocks[ordinal];
+      if (block) {
+        const decoded = decodeLogBlock128(state.rawBlocks[ordinal]);
+        const points = pointsBySegment.get(block.segmentId) || [];
+        const strongPoints = points.filter(point => point.strong);
+        for (const record of decoded.records) {
+          timestampForRecord(record, block, points, strongPoints);
+        }
+        appendCsvRecords(decoded.records);
+      }
+      if (ordinal > 0 && ordinal % 128 === 0) {
+        setDownloadStatus(
+          `Preparing CSV timestamps for block ${ordinal + 1} of ${state.total}...`,
+          ordinal,
+          state.total
+        );
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+    }
+    if (state.csvRows.length) {
+      state.csvParts.push(state.csvRows.join("\r\n") + "\r\n");
+      state.csvRows = [];
+    }
   }
 
   function requestHistoryBlock(ordinal) {
@@ -438,15 +734,21 @@ Aligned to version 0.2.6 of the firmware.
   function appendCsvRecords(records) {
     for (const record of records) {
       const timestamp = record.timestamp ? record.timestamp.toISOString() : "";
+      const amb = record.minuteInFrame === 1 ? record.amb ?? "" : "";
+      const topMinute = record.blockFormat === 1
+        ? 2 : record.frameSampleCount - 1;
+      const top = record.minuteInFrame === topMinute ? record.top ?? "" : "";
       downloadState.csvRows.push([
         timestamp,
         record.dbp ?? "",
-        record.amb ?? "",
-        record.top ?? "",
+        amb,
+        top,
         record.occupancy,
         record.sysFlags,
         record.batteryPercent,
-        record.battHours
+        record.battHours,
+        record.timestampSource,
+        record.timestampAccuracy
       ].join(","));
       downloadState.recordCount++;
       if (downloadState.csvRows.length === 1000) {
@@ -459,7 +761,7 @@ Aligned to version 0.2.6 of the firmware.
   function exportLogCsv(parts) {
     if (!parts.length) return;
     const blob = new Blob([
-      "timestamp_utc,dbp_c,amb_c,top_c,occupancy,sys_flags,battery_percent,batt_hours\r\n",
+      "timestamp_utc,dbp_c,amb_c,top_c,occupancy,sys_flags,battery_percent,batt_hours,timestamp_source,timestamp_accuracy\r\n",
       ...parts
     ], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -479,6 +781,7 @@ Aligned to version 0.2.6 of the firmware.
     downloadState.ordinal = 0;
     downloadState.chunkMask = 0;
     downloadState.blockBuffer = new Uint8Array(128);
+    downloadState.rawBlocks = [];
     downloadState.csvParts = [];
     downloadState.csvRows = [];
     downloadState.recordCount = 0;
@@ -517,8 +820,9 @@ Aligned to version 0.2.6 of the firmware.
     }
     if (downloadState.chunkMask !== 0xFF) return;
 
+    downloadState.rawBlocks.push(downloadState.blockBuffer.slice());
     try {
-      appendCsvRecords(decodeLogBlock128(downloadState.blockBuffer));
+      decodeLogBlock128(downloadState.blockBuffer);
     } catch (err) {
       downloadState.invalidBlocks++;
       console.warn(`Skipping invalid log block ${ordinal}: ${err.message}`);
@@ -533,20 +837,30 @@ Aligned to version 0.2.6 of the firmware.
     const nextOrdinal = ordinal + 1;
     if (nextOrdinal >= downloadState.total) {
       downloadState.active = false;
-      el("btnDownload").disabled = false;
-      if (downloadState.csvRows.length) {
-        downloadState.csvParts.push(downloadState.csvRows.join("\r\n") + "\r\n");
-        downloadState.csvRows = [];
+      downloadState.processing = true;
+      try {
+        setDownloadStatus(
+          `Downloaded all ${downloadState.total} blocks; reconstructing timestamps...`,
+          downloadState.total,
+          downloadState.total
+        );
+        await createCsvAfterDownload(downloadState);
+        const recordCount = downloadState.recordCount;
+        const invalid = downloadState.invalidBlocks;
+        setDownloadStatus(
+          `Downloaded ${downloadState.total} blocks; ${recordCount} minute records` +
+          (invalid ? `; skipped ${invalid} invalid blocks.` : "."),
+          downloadState.total,
+          downloadState.total
+        );
+        exportLogCsv(downloadState.csvParts);
+      } catch (err) {
+        console.error("Timestamp reconstruction or CSV export failed:", err);
+        setDownloadStatus(`Downloaded blocks, but CSV preparation failed: ${err.message}`);
+      } finally {
+        downloadState.processing = false;
+        el("btnDownload").disabled = !bleDevice?.gatt.connected;
       }
-      const recordCount = downloadState.recordCount;
-      const invalid = downloadState.invalidBlocks;
-      setDownloadStatus(
-        `Downloaded ${downloadState.total} blocks; ${recordCount} minute records` +
-        (invalid ? `; skipped ${invalid} invalid blocks.` : "."),
-        downloadState.total,
-        downloadState.total
-      );
-      exportLogCsv(downloadState.csvParts);
       return;
     }
 
@@ -564,7 +878,15 @@ Aligned to version 0.2.6 of the firmware.
   function handleControlNotification(event) {
     const view = event.target.value;
     const opcode = view.getUint8(0);
-    if (opcode === CTRL_STATUS_WARN_1MIN) {
+    if (opcode === CTRL_STATUS_TIME_SYNCED ||
+        opcode === CTRL_STATUS_TIME_SYNC_ERROR) {
+      if (timeSyncResponse) {
+        clearTimeout(timeSyncResponse.timeoutId);
+        const resolve = timeSyncResponse.resolve;
+        timeSyncResponse = null;
+        resolve(opcode === CTRL_STATUS_TIME_SYNCED);
+      }
+    } else if (opcode === CTRL_STATUS_WARN_1MIN) {
       alert("Warning: Logger BLE session will auto-disconnect in 1 minute. Click '+5 Min Session' to stay connected.");
     } else if (opcode === CTRL_STATUS_DWNLD_COUNT && view.byteLength >= 3) {
       startHistoryDownload(view.getUint16(1, true)).catch(err => {
@@ -596,8 +918,28 @@ Aligned to version 0.2.6 of the firmware.
     const dv  = new DataView(buf);
     dv.setUint8(0, CTRL_CMD_SYNC_TIME);
     dv.setUint32(1, epochSec, true);
-    await ctrlChar.writeValue(buf);
-    el("utcStatus").textContent = `UTC Sync: ${new Date(epochSec * 1000).toISOString().slice(11, 19)}Z`;
+    const savedAnchor = new Promise(resolve => {
+      const timeoutId = setTimeout(() => {
+        timeSyncResponse = null;
+        resolve(false);
+      }, 5000);
+      timeSyncResponse = { resolve, timeoutId };
+    });
+    try {
+      await ctrlChar.writeValue(buf);
+      if (!(await savedAnchor)) {
+        throw new Error("Logger could not persist the time anchor.");
+      }
+      el("utcStatus").textContent =
+        `UTC Sync: ${new Date(epochSec * 1000).toISOString().slice(11, 19)}Z`;
+    } catch (err) {
+      if (timeSyncResponse) {
+        clearTimeout(timeSyncResponse.timeoutId);
+        timeSyncResponse = null;
+      }
+      el("utcStatus").textContent = "UTC Sync: failed";
+      throw err;
+    }
   }
 
   // Shared connection & auto-auth routine used by both Manual Picker and Background Auto-Connect
@@ -677,6 +1019,12 @@ Aligned to version 0.2.6 of the firmware.
   }
 
   function onDisconnected() {
+    if (timeSyncResponse) {
+      clearTimeout(timeSyncResponse.timeoutId);
+      const resolve = timeSyncResponse.resolve;
+      timeSyncResponse = null;
+      resolve(false);
+    }
     if (downloadState?.active) {
       downloadState.active = false;
       setDownloadStatus("Connection lost; download stopped.");
@@ -731,7 +1079,7 @@ Aligned to version 0.2.6 of the firmware.
 
   el("btnDownload").addEventListener("click", async () => {
     if (!ctrlChar || !historyChar || downloadState?.active) return;
-    downloadState = { active: true, pending: true };
+    downloadState = { active: true, pending: true, rawBlocks: [] };
     el("btnDownload").disabled = true;
     setDownloadStatus("Requesting stored blocks...");
     try {

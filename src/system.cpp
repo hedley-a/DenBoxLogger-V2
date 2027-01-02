@@ -5,11 +5,69 @@
 #include "config.h"
 
 constexpr uint8_t MAX_REG_SNAPSHOTS = 24;
+constexpr uint32_t RTC2_COUNTER_MASK = 0x00FFFFFFUL;
+constexpr uint32_t RTC2_COUNTER_RANGE = 0x01000000UL;
 #ifdef DEBUG
 static RegSnapshot regBuffer[MAX_REG_SNAPSHOTS];
 static uint8_t regBufHead  = 0;
 static uint8_t regBufCount = 0;
 #endif
+static volatile uint32_t rtc2OverflowCount = 0;
+static bool timestampClockReady = false;
+
+extern "C" void RTC2_IRQHandler(void) {
+  if (NRF_RTC2->EVENTS_OVRFLW) {
+    NRF_RTC2->EVENTS_OVRFLW = 0;
+    rtc2OverflowCount++;
+  }
+}
+
+bool initializeTimestampClock() {
+  if (timestampClockReady) return true;
+
+  uint32_t waitStartMs = millis();
+  while ((NRF_CLOCK->LFCLKSTAT & CLOCK_LFCLKSTAT_STATE_Msk) == 0 &&
+         static_cast<uint32_t>(millis() - waitStartMs) < 1000UL) {
+    delay(1);
+  }
+  if ((NRF_CLOCK->LFCLKSTAT & CLOCK_LFCLKSTAT_STATE_Msk) == 0) return false;
+
+  NRF_RTC2->TASKS_STOP = 1;
+  NRF_RTC2->INTENCLR = 0xFFFFFFFFUL;
+  NRF_RTC2->EVENTS_OVRFLW = 0;
+  NRF_RTC2->PRESCALER = 0;
+  NRF_RTC2->TASKS_CLEAR = 1;
+  rtc2OverflowCount = 0;
+
+  NRF_RTC2->INTENSET = RTC_INTENSET_OVRFLW_Msk;
+  NVIC_ClearPendingIRQ(RTC2_IRQn);
+  NVIC_SetPriority(RTC2_IRQn, 7);
+  NVIC_EnableIRQ(RTC2_IRQn);
+  NRF_RTC2->TASKS_START = 1;
+  timestampClockReady = true;
+  return true;
+}
+
+uint64_t loggerMonotonicTicks() {
+  if (!timestampClockReady) return 0;
+
+  const uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+
+  uint32_t overflowCount = rtc2OverflowCount;
+  uint32_t counter = NRF_RTC2->COUNTER & RTC2_COUNTER_MASK;
+  if (NRF_RTC2->EVENTS_OVRFLW) {
+    const uint32_t afterOverflow = NRF_RTC2->COUNTER & RTC2_COUNTER_MASK;
+    if (afterOverflow < counter) counter = afterOverflow;
+    overflowCount++;
+    rtc2OverflowCount = overflowCount;
+    NRF_RTC2->EVENTS_OVRFLW = 0;
+    NVIC_ClearPendingIRQ(RTC2_IRQn);
+  }
+
+  if (primask == 0) __enable_irq();
+  return static_cast<uint64_t>(overflowCount) * RTC2_COUNTER_RANGE + counter;
+}
 
 // ============================================================================
 // STATUS LED & REGISTER DIAGNOSTICS

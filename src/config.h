@@ -11,14 +11,14 @@
 // ============================================================================
 // BUILD MODES
 // ============================================================================
-#define DEBUG // Comment out for production firmware
+//#define DEBUG // Comment out for production firmware
 
 // ============================================================================
 // FIRMWARE VERSION (Single source of truth)
 // ============================================================================
 constexpr uint8_t FW_VER_MAJOR = 0;
-constexpr uint8_t FW_VER_MINOR = 2;
-constexpr uint8_t FW_VER_PATCH = 6;
+constexpr uint8_t FW_VER_MINOR = 3;
+constexpr uint8_t FW_VER_PATCH = 0;
 
 // 22.12.2026 : TMP102 subsitute for SHT41 -  
 // poll the OS ready bit in register 0x01 for conversion complete
@@ -72,7 +72,9 @@ enum CtrlCmd : uint8_t {
   CTRL_CMD_ENTER_DFU    = 0x08, // App -> Logger: Reboot into Nordic OTA DFU Bootloader
   CTRL_CMD_DWNLD_ACK    = 0x09, // App -> Logger: Acknowledge a 128-byte history block
   CTRL_STATUS_DWNLD_COUNT = 0x0A, // Logger -> App: Opcode + uint16 block count
-  CTRL_STATUS_DWNLD_ERROR = 0x0B  // Logger -> App: Download/storage error
+  CTRL_STATUS_DWNLD_ERROR = 0x0B, // Logger -> App: Download/storage error
+  CTRL_STATUS_TIME_SYNCED = 0x0C, // Logger -> App: PWA epoch anchor persisted
+  CTRL_STATUS_TIME_SYNC_ERROR = 0x0D // Logger -> App: Epoch anchor persistence failed
 };
 
 constexpr uint8_t HISTORY_CMD_READ_BLOCK = 0x01;
@@ -223,7 +225,7 @@ extern uint32_t loopCounter;
 extern uint8_t dbpCount;            // Number of valid DBP samples collected (max 3)
 extern bool rDevValid;              // True once 3 samples exist to compute dT/dt
 extern uint32_t baseEpochSec;       // Wall-clock Unix epoch synced from phone
-extern uint32_t baseSyncMs;         // millis() timestamp when baseEpochSec was received
+extern uint64_t baseSyncTicks;      // LF-clock ticks when baseEpochSec was received
 extern uint32_t lastDayIndex;       // Day number (epoch / 86400) for midnight rollover
 
 // ============================================================================
@@ -234,11 +236,14 @@ void sampleFastSensors(SensorPayload &p, uint32_t sampleTimestampMs);
 void sampleSlowSensors(SensorPayload &p);
 void resetDerivatives();
 uint32_t getCurrentEpochSec();
+bool initializeTimestampClock();
+uint64_t loggerMonotonicTicks();
 uint8_t getBatteryLevelPersisted(float raw_vbat, float temp_c, bool force_reset = false);
 uint8_t batteryLevelToPercent(uint8_t level);
 
 // ble_manage.cpp: SoftDevice GATT setup, auth callbacks, & beacon bursts
 void setupBLE();
+void processPendingTimeSync();
 void updateBlePayloadAndNotify(SensorPayload &p);
 void manageBleAdvertisingAndSession();
 uint32_t bleAdvertisingNextEventDelayMs();
@@ -266,8 +271,8 @@ void printDebugReadings(uint32_t timestamp);
 
 // log_storage.cpp: 128-byte hourly QSPI ring buffer
 bool logStorageInit();
-bool logStorageAppend(const SensorPayload &sample, uint32_t sampleMs);
-void logStorageOnTimeSync(uint32_t epochSec, uint32_t syncMs);
+bool logStorageAppend(const SensorPayload &sample);
+bool logStorageOnTimeSync(uint32_t epochSec, uint64_t syncTicks);
 bool logStorageFlushPartial();
 uint16_t logStorageBlockCount();
 bool logStorageBeginRead();

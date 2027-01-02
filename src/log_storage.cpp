@@ -12,6 +12,9 @@
 
 static constexpr uint32_t LOG_META_MAGIC = 0x324C4244UL;
 static constexpr uint16_t LOG_META_VERSION = 1;
+static constexpr uint32_t LOG_SYNC_MAGIC = 0x31414E53UL;
+static constexpr uint16_t LOG_SYNC_VERSION = 1;
+static constexpr uint64_t LOG_LFCLK_HZ = 32768ULL;
 static constexpr uint32_t LOG_SECTOR_BYTES = 4096;
 static constexpr uint32_t LOG_QSPI_DPM_ENTRY_DELAY_US = 50UL;
 static constexpr uint8_t LOG_META_ERASE_PENDING = 0x01;
@@ -19,6 +22,8 @@ static constexpr uint8_t LOG_META_WRITE_PENDING = 0x02;
 static constexpr uint8_t LOG_BATTERY_INDEX[7] = {7, 6, 3, 2, 1, 0, 0};
 static constexpr const char *LOG_META_PATHS[] = {
     "/log_state_a.bin", "/log_state_b.bin"};
+static constexpr const char *LOG_SYNC_PATHS[] = {
+    "/sync_anchor_a.bin", "/sync_anchor_b.bin"};
 static const SPIFlash_Device_t logFlashDevice = P25Q16H;
 
 #ifdef DEBUG
@@ -44,6 +49,20 @@ struct __attribute__((packed)) LogStoreMetadata {
   uint32_t pendingRemainderMs;
   uint8_t pendingSession;
   uint8_t reserved;
+  uint32_t crc;
+};
+
+struct __attribute__((packed)) LogSyncAnchor {
+  uint32_t magic;
+  uint16_t version;
+  uint32_t generation;
+  uint32_t epochSec;
+  uint64_t monotonicTicks;
+  uint16_t ringSlot;
+  uint16_t blockCount;
+  uint8_t activeSampleCount;
+  uint8_t sessionId;
+  uint16_t reserved;
   uint32_t crc;
 };
 
@@ -190,16 +209,23 @@ static LogBlock1Hr activeBlock;
 static uint8_t activeSampleCount = 0;
 static uint8_t activeSummaryFlags = 0;
 static uint8_t activeBatteryLevel = 0;
-static uint32_t activeStartMs = 0;
+static uint64_t activeStartTicks = 0;
 static uint32_t activeEpoch = 0xFFFFFFFFUL;
+static bool activePwaAnchor = false;
+static bool nextBlockPwaAnchor = false;
 static uint32_t runtimeCheckpointMs = 0;
 static uint16_t previousDbpRaw = 0xFFFFU;
 static uint16_t frameDbpRaw = 0xFFFFU;
 static float frameDbpTemp = NAN;
+static uint16_t frameStartElapsedSeconds = 0;
+static float frameTopSum = 0.0f;
+static uint8_t frameTopValidCount = 0;
 static uint8_t bootErrorFlags = 0;
 static bool metadataReady = false;
 static bool storageHealthy = false;
 static bool flashReading = false;
+static uint8_t syncAnchorCount = 0;
+static LogSyncAnchor latestSyncAnchor = {};
 
 static bool storageDebugSerial() {
   return debugSerialAvailable();
@@ -272,6 +298,100 @@ static bool writeMetadata(LogStoreMetadata candidate) {
   }
 
   metadata = candidate;
+  return true;
+}
+
+static bool syncAnchorValid(const LogSyncAnchor &candidate) {
+  return candidate.magic == LOG_SYNC_MAGIC &&
+         candidate.version == LOG_SYNC_VERSION &&
+         candidate.ringSlot < LOG_BLOCK_CAPACITY &&
+         candidate.blockCount <= LOG_BLOCK_CAPACITY &&
+         candidate.activeSampleCount <= LOG_SAMPLES_PER_BLOCK &&
+         candidate.crc ==
+             crc32(reinterpret_cast<const uint8_t *>(&candidate),
+                   offsetof(LogSyncAnchor, crc));
+}
+
+static bool readSyncAnchorFile(const char *path, LogSyncAnchor &out,
+                              bool &exists) {
+  Adafruit_LittleFS_Namespace::File file =
+      InternalFS.open(path, Adafruit_LittleFS_Namespace::FILE_O_READ);
+  exists = static_cast<bool>(file);
+  if (!exists) return false;
+
+  const int bytesRead =
+      file.read(reinterpret_cast<uint8_t *>(&out), sizeof(out));
+  file.close();
+  return bytesRead == static_cast<int>(sizeof(out)) && syncAnchorValid(out);
+}
+
+static void loadSyncAnchors() {
+  LogSyncAnchor first = {};
+  LogSyncAnchor second = {};
+  bool firstExists = false;
+  bool secondExists = false;
+  const bool firstValid =
+      readSyncAnchorFile(LOG_SYNC_PATHS[0], first, firstExists);
+  const bool secondValid =
+      readSyncAnchorFile(LOG_SYNC_PATHS[1], second, secondExists);
+
+  if (firstValid && secondValid) {
+    if (static_cast<int32_t>(first.generation - second.generation) > 0) {
+      latestSyncAnchor = first;
+    } else {
+      latestSyncAnchor = second;
+    }
+    syncAnchorCount = 2;
+  } else if (firstValid || secondValid) {
+    latestSyncAnchor = firstValid ? first : second;
+    syncAnchorCount = 1;
+  } else {
+    latestSyncAnchor = {};
+    syncAnchorCount = 0;
+  }
+
+  if ((firstExists || secondExists) && syncAnchorCount == 0 &&
+      storageDebugSerial()) {
+    Serial.println("Log storage: no valid LittleFS time-sync anchor found.");
+  }
+}
+
+static bool writeSyncAnchor(LogSyncAnchor candidate) {
+  candidate.magic = LOG_SYNC_MAGIC;
+  candidate.version = LOG_SYNC_VERSION;
+  candidate.generation =
+      syncAnchorCount ? latestSyncAnchor.generation + 1U : 1U;
+  candidate.crc =
+      crc32(reinterpret_cast<const uint8_t *>(&candidate),
+            offsetof(LogSyncAnchor, crc));
+
+  const char *path = LOG_SYNC_PATHS[candidate.generation & 1U];
+  InternalFS.remove(path);
+  Adafruit_LittleFS_Namespace::File file =
+      InternalFS.open(path, Adafruit_LittleFS_Namespace::FILE_O_WRITE);
+  if (!file) {
+    if (storageDebugSerial()) {
+      Serial.printf("Log storage: time-sync anchor open failed (%s).\n",
+                    path);
+    }
+    return false;
+  }
+
+  const size_t written =
+      file.write(reinterpret_cast<const uint8_t *>(&candidate),
+                 sizeof(candidate));
+  file.close();
+  if (written != sizeof(candidate)) {
+    if (storageDebugSerial()) {
+      Serial.printf("Log storage: time-sync anchor short write (%u/%u bytes).\n",
+                    static_cast<unsigned>(written),
+                    static_cast<unsigned>(sizeof(candidate)));
+    }
+    return false;
+  }
+
+  latestSyncAnchor = candidate;
+  if (syncAnchorCount < 2) syncAnchorCount++;
   return true;
 }
 
@@ -402,7 +522,8 @@ static bool commitActiveBlock() {
   }
 
   alignas(4) LogBlock1Hr block = activeBlock;
-  block.bytes[0] = static_cast<uint8_t>(0xA0U | (activeBatteryLevel & 0x07U));
+  block.bytes[0] =
+      static_cast<uint8_t>(LOG_V2_MAGIC | (activeBatteryLevel & 0x07U));
   block.bytes[1] = static_cast<uint8_t>(
       ((metadata.sessionId & 0x0FU) << 4) | (activeSummaryFlags & 0x0FU));
   const uint32_t elapsedMs =
@@ -542,10 +663,15 @@ static bool commitActiveBlock() {
   runtimeCheckpointMs = millis();
   activeSampleCount = 0;
   activeSummaryFlags = 0;
+  activeStartTicks = 0;
+  activePwaAnchor = false;
   bootErrorFlags = 0;
   previousDbpRaw = 0xFFFFU;
   frameDbpRaw = 0xFFFFU;
   frameDbpTemp = NAN;
+  frameStartElapsedSeconds = 0;
+  frameTopSum = 0.0f;
+  frameTopValidCount = 0;
   memset(activeBlock.bytes, 0xFF, sizeof(activeBlock.bytes));
   return true;
 }
@@ -568,6 +694,7 @@ bool logStorageInit() {
       readMetadataFile(LOG_META_PATHS[0], first, firstExists);
   const bool secondValid =
       readMetadataFile(LOG_META_PATHS[1], second, secondExists);
+  loadSyncAnchors();
   const bool hadMetadata = firstValid || secondValid;
   if (storageDebugSerial()) {
     Serial.printf("Log storage metadata: A exists=%u valid=%u; B exists=%u valid=%u.\n",
@@ -607,19 +734,14 @@ bool logStorageInit() {
 
   if (hadMetadata) {
     const uint32_t resetReason = NRF_POWER->RESETREAS;
-    const uint32_t hardResetMask =
-        POWER_RESETREAS_RESETPIN_Msk | POWER_RESETREAS_OFF_Msk |
-        POWER_RESETREAS_DIF_Msk;
-    if (resetReason == 0 || (resetReason & hardResetMask) != 0) {
-      LogStoreMetadata next = metadata;
-      next.sessionId = static_cast<uint8_t>((metadata.sessionId + 1U) & 0x0FU);
-      if (!writeMetadata(next)) {
-        if (storageDebugSerial()) {
-          Serial.println("Log storage init failed: could not persist new session.");
-        }
-        storageHealthy = false;
-        return false;
+    LogStoreMetadata next = metadata;
+    next.sessionId = static_cast<uint8_t>((metadata.sessionId + 1U) & 0x0FU);
+    if (!writeMetadata(next)) {
+      if (storageDebugSerial()) {
+        Serial.println("Log storage init failed: could not persist new session.");
       }
+      storageHealthy = false;
+      return false;
     }
     if (resetReason & POWER_RESETREAS_DOG_Msk) bootErrorFlags |= 0x04U;
   }
@@ -628,6 +750,9 @@ bool logStorageInit() {
   runtimeCheckpointMs = millis();
   activeSampleCount = 0;
   activeSummaryFlags = 0;
+  activeStartTicks = 0;
+  activePwaAnchor = false;
+  nextBlockPwaAnchor = false;
   previousDbpRaw = 0xFFFFU;
   frameDbpRaw = 0xFFFFU;
   frameDbpTemp = NAN;
@@ -663,17 +788,21 @@ bool logStorageInit() {
   return storageHealthy;
 }
 
-bool logStorageAppend(const SensorPayload &sample, uint32_t sampleMs) {
+bool logStorageAppend(const SensorPayload &sample) {
   if (!metadataReady || !storageHealthy) return false;
   if (activeSampleCount == LOG_SAMPLES_PER_BLOCK && !commitActiveBlock())
     return false;
 
+  const uint64_t sampleTicks = loggerMonotonicTicks();
   const uint32_t epoch = getCurrentEpochSec();
   if (activeSampleCount == 0) {
     memset(activeBlock.bytes, 0xFF, sizeof(activeBlock.bytes));
-    activeStartMs = sampleMs;
+    activeStartTicks = sampleTicks;
     activeEpoch = epoch ? epoch : 0xFFFFFFFFUL;
     activeSummaryFlags = sampleErrorFlags(epoch);
+    activePwaAnchor = nextBlockPwaAnchor;
+    nextBlockPwaAnchor = false;
+    frameStartElapsedSeconds = 0;
   } else {
     activeSummaryFlags |= sampleErrorFlags(epoch);
   }
@@ -683,8 +812,10 @@ bool logStorageAppend(const SensorPayload &sample, uint32_t sampleMs) {
   const uint16_t currentDbp = rawDbp(sample.dbpTemp);
   const uint8_t frame = activeSampleCount / 4U;
   const uint8_t minute = activeSampleCount % 4U;
-  const size_t wordOffset =
-      LOG_BLOCK_HEADER_BYTES + static_cast<size_t>(frame) * 8U + minute * 2U;
+  const size_t frameOffset =
+      LOG_BLOCK_HEADER_BYTES +
+      static_cast<size_t>(frame) * LOG_V2_SUPERFRAME_BYTES;
+  const size_t wordOffset = frameOffset + minute * 2U;
   uint16_t word = 0xFFFFU;
 
   if (minute == 0) {
@@ -692,6 +823,8 @@ bool logStorageAppend(const SensorPayload &sample, uint32_t sampleMs) {
     frameDbpRaw = currentDbp;
     frameDbpTemp = sample.dbpTemp;
     previousDbpRaw = currentDbp;
+    frameTopSum = 0.0f;
+    frameTopValidCount = 0;
   } else if (currentDbp != 1023U && frameDbpRaw != 1023U &&
              frameDbpRaw != 0xFFFFU && previousDbpRaw != 0xFFFFU &&
              previousDbpRaw != 1023U) {
@@ -700,8 +833,7 @@ bool logStorageAppend(const SensorPayload &sample, uint32_t sampleMs) {
       word = logPackDeltaWord(
           delta, delta02(sample.tmp102Temp, frameDbpTemp));
     } else if (minute == 2) {
-      word = logPackDeltaWord(
-          delta, delta02(sample.topTemp, frameDbpTemp));
+      word = logPackDeltaWord(delta, INT8_MIN);
     } else {
       word = logPackMinute3(frame, sampleErrorFlags(epoch), delta);
     }
@@ -710,17 +842,101 @@ bool logStorageAppend(const SensorPayload &sample, uint32_t sampleMs) {
     previousDbpRaw = currentDbp;
   }
 
+  if (isfinite(sample.topTemp) && sample.topTemp > -90.0f) {
+    frameTopSum += sample.topTemp;
+    frameTopValidCount++;
+  }
+
   logWriteU16(activeBlock.bytes, wordOffset, word);
+  if (sampleTicks < activeStartTicks) {
+    storageHealthy = false;
+    if (storageDebugSerial()) {
+      Serial.println("Log storage: LF-clock moved backwards within a block.");
+    }
+    return false;
+  }
+  const uint64_t elapsedSeconds =
+      (sampleTicks - activeStartTicks) / LOG_LFCLK_HZ;
+  if (elapsedSeconds > LOG_V2_TIME_OFFSET_MASK) {
+    storageHealthy = false;
+    if (storageDebugSerial()) {
+      Serial.println("Log storage: block exceeded the 12-bit elapsed-time range.");
+    }
+    return false;
+  }
+  if (minute == 0) {
+    frameStartElapsedSeconds = static_cast<uint16_t>(elapsedSeconds);
+  }
+
+  const size_t topWordOffset = frameOffset + 4U;
+  const uint16_t topWord = logReadU16(activeBlock.bytes, topWordOffset);
+  if (minute < 2 || topWord != 0xFFFFU) {
+    const int8_t averageDelta =
+        frameTopValidCount == minute + 1U
+            ? delta02(frameTopSum / frameTopValidCount, frameDbpTemp)
+            : INT8_MIN;
+    const uint8_t dbpWord =
+        topWord == 0xFFFFU ? 0U : static_cast<uint8_t>(topWord);
+    logWriteU16(
+        activeBlock.bytes, topWordOffset,
+        static_cast<uint16_t>(dbpWord) |
+            (static_cast<uint16_t>(static_cast<uint8_t>(averageDelta)) << 8));
+  }
+
+  const uint16_t timeWord = logV2TimeWord(
+      frameStartElapsedSeconds, minute + 1U,
+      activePwaAnchor && frame == 0);
+  if (timeWord == 0xFFFFU) {
+    storageHealthy = false;
+    return false;
+  }
+  logWriteU16(activeBlock.bytes, frameOffset + 8U, timeWord);
   activeSampleCount++;
   if (activeSampleCount == LOG_SAMPLES_PER_BLOCK) return commitActiveBlock();
   return true;
 }
 
-void logStorageOnTimeSync(uint32_t epochSec, uint32_t syncMs) {
-  if (activeSampleCount && activeEpoch == 0xFFFFFFFFUL) {
-    activeEpoch = epochSec - ((uint32_t)(syncMs - activeStartMs) / 1000UL);
-    activeSummaryFlags &= static_cast<uint8_t>(~0x01U);
+bool logStorageOnTimeSync(uint32_t epochSec, uint64_t syncTicks) {
+  if (!metadataReady || !storageHealthy || epochSec == 0 ||
+      epochSec == 0xFFFFFFFFUL) {
+    return false;
   }
+
+  uint64_t elapsedSeconds = 0;
+  uint16_t firstFrameTime = 0xFFFFU;
+  if (activeSampleCount) {
+    if (syncTicks < activeStartTicks) return false;
+    elapsedSeconds = (syncTicks - activeStartTicks) / LOG_LFCLK_HZ;
+    if (elapsedSeconds > LOG_V2_TIME_OFFSET_MASK ||
+        epochSec <= elapsedSeconds) {
+      return false;
+    }
+    firstFrameTime =
+        logReadU16(activeBlock.bytes, LOG_BLOCK_HEADER_BYTES + 8U);
+    if (firstFrameTime == 0xFFFFU) return false;
+  }
+
+  LogSyncAnchor anchor = {};
+  anchor.epochSec = epochSec;
+  anchor.monotonicTicks = syncTicks;
+  anchor.ringSlot = metadata.nextSlot;
+  anchor.blockCount = metadata.blockCount;
+  anchor.activeSampleCount = activeSampleCount;
+  anchor.sessionId = metadata.sessionId;
+  if (!writeSyncAnchor(anchor)) return false;
+
+  if (activeSampleCount) {
+    activeEpoch = epochSec - static_cast<uint32_t>(elapsedSeconds);
+    activePwaAnchor = true;
+    const size_t firstFrameTimeOffset = LOG_BLOCK_HEADER_BYTES + 8U;
+    logWriteU16(activeBlock.bytes, firstFrameTimeOffset,
+                logV2TimeWord(logV2ElapsedSeconds(firstFrameTime),
+                              logV2SampleCount(firstFrameTime), true));
+    if (!commitActiveBlock()) return false;
+  } else {
+    nextBlockPwaAnchor = true;
+  }
+  return true;
 }
 
 bool logStorageFlushPartial() {
@@ -788,8 +1004,10 @@ bool logStorageClearHistory() {
 
   activeSampleCount = 0;
   activeSummaryFlags = 0;
-  activeStartMs = 0;
+  activeStartTicks = 0;
   activeEpoch = 0xFFFFFFFFUL;
+  activePwaAnchor = false;
+  nextBlockPwaAnchor = false;
   previousDbpRaw = 0xFFFFU;
   frameDbpRaw = 0xFFFFU;
   frameDbpTemp = NAN;

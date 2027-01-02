@@ -268,7 +268,10 @@ uint32_t getCurrentEpochSec()
 {
   if (baseEpochSec == 0)
     return 0;
-  return baseEpochSec + ((uint32_t)(millis() - baseSyncMs) / 1000UL);
+  const uint64_t ticks = loggerMonotonicTicks();
+  if (ticks < baseSyncTicks) return 0;
+  return baseEpochSec +
+         static_cast<uint32_t>((ticks - baseSyncTicks) / 32768ULL);
 }
 
 static void resetDailyStats()
